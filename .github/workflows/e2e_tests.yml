@@ -9,6 +9,8 @@ jobs:
   e2e:
     name: e2e-tests
     if: contains(github.event.pull_request.labels.*.name, 'e2e-test')
+    # the environment's required reviewers (the fh-core-committers team) must approve each run before it starts
+    environment: e2e
     runs-on: ubuntu-latest
     permissions:
       contents: read
