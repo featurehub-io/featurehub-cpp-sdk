@@ -333,6 +333,53 @@ TEST(Provider, ShuttingDownFromAListener) {
   EXPECT_TRUE(Eventually([&] { return done.load(); }));
 }
 
+TEST(Provider, StartedByManyThreadsHasOneConnection) {
+  for (const bool streaming : {true, false}) {
+    SCOPED_TRACE(streaming ? "streaming" : "polling");
+    TestServer server([&](const Request&, int, TestServer::Reply& r) {
+      const json features =
+          json::array({Feature("1", "kwong", 1, "STRING", "pastry")});
+      if (!streaming) return r.Send(200, Body(features));
+      r.Stream();
+      r.Event("features", features.dump());
+      r.Hang();
+    });
+    ProviderOptions options =
+        streaming ? OptionsFor(server) : PollingOptions(server, 60s);
+    const auto provider = Make(options);
+    std::vector<std::thread> threads;
+    for (int i = 0; i < 20; ++i) {
+      threads.emplace_back(
+          [&] { EXPECT_TRUE(provider->Init(User("ling")).ok()); });
+    }
+    for (std::thread& thread : threads) thread.join();
+    EXPECT_EQ(server.request_count(), 1);
+    EXPECT_TRUE(provider->Shutdown().ok());
+    EXPECT_EQ(Read(*provider, "kwong", User("orm")), "always wonder");
+    (void)provider->SetContext(User("orm"));
+    std::this_thread::sleep_for(50ms);
+    EXPECT_EQ(server.request_count(), 1);
+  }
+}
+
+TEST(Provider, ClosingEndsAWaitingRetry) {
+  for (const bool streaming : {true, false}) {
+    TestServer server(
+        [](const Request&, int, TestServer::Reply& r) { r.Send(503); });
+    // Both try again after 100ms.
+    ProviderOptions options =
+        streaming ? OptionsFor(server) : PollingOptions(server, 100ms);
+    options.wait_for_ready = 20ms;
+    const auto provider = Make(options);
+    EXPECT_FALSE(provider->Init(User("ling")).ok());
+    ASSERT_TRUE(Eventually([&] { return server.request_count() == 1; }));
+    EXPECT_TRUE(provider->Shutdown().ok());
+    const int before = server.request_count();
+    std::this_thread::sleep_for(300ms);
+    EXPECT_EQ(server.request_count(), before);
+  }
+}
+
 TEST(Provider, ReportsChangesWithoutANewVersion) {
   const auto pastry = [](json changes = json::object()) {
     json feature = Feature("1", "kwong", 3, "STRING", "tofu");

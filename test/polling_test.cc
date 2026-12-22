@@ -125,6 +125,28 @@ TEST(Polling, PassiveRecoversFromAFailedStart) {
   }
 }
 
+TEST(Polling, PassiveRecoversFromAFailedContextChange) {
+  TestServer server([](const Request& request, int n, Reply& r) {
+    if (n == 2 || n == 3) return r.Send(503);
+    r.Send(200, Body(json::array({Feature("1", "who", 1, "STRING",
+                                          request.Header("x-featurehub"))})));
+  });
+  ProviderOptions options =
+      PollingOptions(server, 300ms, kServerKey, ConnectMode::kPassivePolling);
+  options.wait_for_ready = 100ms;
+  const auto provider = Make(options);
+  ASSERT_TRUE(provider->Init(User("ling")).ok());
+  EXPECT_FALSE(provider->SetContext(User("orm")).ok());
+  ASSERT_EQ(server.request_count(), 2);
+  // Not before the interval has passed, and then once an interval.
+  EXPECT_EQ(Read(*provider, "who", User("orm")), "always wonder");
+  EXPECT_EQ(server.request_count(), 2);
+  EXPECT_TRUE(Eventually([&] {
+    return Read(*provider, "who", User("orm")) == "userkey=orm";
+  }));
+  EXPECT_EQ(server.request_count(), 4);
+}
+
 TEST(Polling, Etags) {
   TestServer server([](const Request&, int n, Reply& r) {
     if (n == 1) {

@@ -154,6 +154,19 @@ TEST(Strategies, UnknownTypesAndNullFieldsNeverFail) {
   EXPECT_EQ(by_percentage->strategy->id, "c");
 }
 
+// rollout-strategies.yaml mixed_regex_vectors, with the values in both orders.
+TEST(Strategies, AnInvalidPatternAmongTheValues) {
+  for (const char* const invalid : {"a++", "(", "[z-a]"}) {
+    for (const json& values : {json::array({invalid, "^orm$"}),
+                               json::array({"^orm$", invalid})}) {
+      EXPECT_TRUE(Matches("STRING", "REGEX", values, std::string("orm")))
+          << values;
+      EXPECT_FALSE(Matches("STRING", "REGEX", values, std::string("ling")))
+          << values;
+    }
+  }
+}
+
 // rollout-strategies.yaml mixed_ip_vectors, with the values in both orders.
 TEST(Strategies, AnInvalidIpBlockAmongTheValues) {
   for (const char* const invalid : {"2001:db8::/32", "10.0.0.0/33", "kwong"}) {
