@@ -1,0 +1,656 @@
+#include "src/shared_store.h"
+
+#include <gmock/gmock.h>
+#include <gtest/gtest.h>
+
+#include <atomic>
+#include <set>
+
+#include "src/js.h"
+#include "src/repository_impl.h"
+#include "test/provider_util.h"
+
+// The stores' rules (feature-store.yaml), against a server the test controls.
+namespace featurehub::internal {
+namespace {
+
+using namespace std::chrono_literals;
+using ::testing::HasSubstr;
+using featurehub::testing::Eventually;
+using featurehub::testing::Feature;
+using nlohmann::json;
+
+// Features as "id:version". The key is the id.
+json F(const std::string& text) {
+  const size_t colon = text.find(':');
+  const std::string id = text.substr(0, colon);
+  return Feature(id, id, std::stoi(text.substr(colon + 1)), "STRING", text);
+}
+json Fs(const std::vector<std::string>& texts) {
+  json features = json::array();
+  for (const std::string& text : texts) features.push_back(F(text));
+  return features;
+}
+
+struct FakeServer {
+  std::mutex mutex;
+  std::optional<std::string> item;
+  int token = 0;
+  bool down = false;
+  bool too_large = false;
+  int reads = 0;
+  int write_attempts = 0;
+  int writes = 0;
+  std::function<void()> before_write;  // called without the lock
+  std::function<void()> after_read;
+
+  void Set(const std::vector<std::string>& features) {
+    SetText(Fs(features).dump());
+  }
+  void SetText(std::optional<std::string> text) {
+    const std::lock_guard<std::mutex> lock(mutex);
+    item = std::move(text);
+    ++token;
+  }
+  void SetDown(bool is_down) {
+    const std::lock_guard<std::mutex> lock(mutex);
+    down = is_down;
+  }
+  template <typename T>
+  T Get(T FakeServer::*member) {
+    const std::lock_guard<std::mutex> lock(mutex);
+    return this->*member;
+  }
+  // What it holds, as "id:version"; {"none"} if there is no item.
+  std::set<std::string> Held() {
+    const std::lock_guard<std::mutex> lock(mutex);
+    if (!item) return {"none"};
+    std::set<std::string> held;
+    for (const json& f : json::parse(*item)) {
+      held.insert(f["id"].get<std::string>() + ":" + f["version"].dump());
+    }
+    return held;
+  }
+};
+
+class FakeBackend : public SharedBackend {
+ public:
+  explicit FakeBackend(FakeServer* server) : server_(server) {}
+  absl::StatusOr<Stored> Read(const std::optional<std::string>& last) override {
+    auto stored = BeginWrite();
+    if (stored.ok() && stored->features && stored->sha == last) {
+      return Stored{true, std::nullopt, stored->sha};
+    }
+    return stored;
+  }
+  absl::StatusOr<Stored> BeginWrite() override {
+    Stored stored;
+    {
+      const std::lock_guard<std::mutex> lock(server_->mutex);
+      ++server_->reads;
+      if (server_->down) return absl::UnavailableError("down");
+      token_ = server_->token;
+      if (server_->item) stored.features = ParseStored(*server_->item);
+      if (stored.features) stored.sha = FeaturesSha(*stored.features);
+    }
+    if (server_->after_read) server_->after_read();
+    return stored;
+  }
+  absl::StatusOr<Written> Write(const std::string& features,
+                                const std::string& /*sha*/) override {
+    if (server_->before_write) server_->before_write();
+    const std::lock_guard<std::mutex> lock(server_->mutex);
+    ++server_->write_attempts;
+    if (server_->down) return absl::UnavailableError("down");
+    if (server_->too_large) return Written::kTooLarge;
+    if (server_->token != token_) return Written::kConflict;
+    server_->item = features;
+    ++server_->token;
+    ++server_->writes;
+    return Written::kYes;
+  }
+  bool used_old_connection() const override { return false; }
+
+ private:
+  FakeServer* server_;
+  int token_ = 0;
+};
+
+class SharedStoreTest : public ::testing::Test {
+ protected:
+  // One process: a repository, and a store that follows it.
+  struct Process {
+    explicit Process(FakeServer* server, bool read_only = false,
+                     std::optional<std::chrono::milliseconds> interval = 20ms,
+                     bool attach = true, int attempts = 3)
+        : store({"fake", "featurehub", 1ms, attempts, interval},
+                [server](const std::string&) {
+                  return std::make_unique<FakeBackend>(server);
+                }) {
+      target.repository = repository;
+      target.api_key = "default/isaan/ling*orm";
+      target.environment_id = "isaan";
+      target.client_evaluated = true;
+      target.read_only = read_only;
+      target.log = [this](LogLevel, std::string_view message) {
+        const std::lock_guard<std::mutex> lock(mutex);
+        log += message;
+      };
+      repository->AddFeaturesChangedListener([this](const auto&) { ++changes; });
+      if (attach) EXPECT_TRUE(store.Attach(target).ok());
+    }
+    std::set<std::string> Held() {
+      std::set<std::string> held;
+      for (const auto& [id, version] : repository->impl().IdsAndVersions()) {
+        held.insert(id + ":" + std::to_string(version));
+      }
+      return held;
+    }
+    std::string Log() {
+      const std::lock_guard<std::mutex> lock(mutex);
+      return log;
+    }
+    std::mutex mutex;
+    std::string log;
+    std::atomic<int> changes{0};
+    std::shared_ptr<FeatureRepository> repository =
+        std::make_shared<FeatureRepository>();
+    FeatureStoreTarget target;
+    SharedStore store;
+  };
+
+  // Waits for a refresh that started after this was called to finish.
+  void Settle() {
+    const int reads = server_.Get(&FakeServer::reads);
+    ASSERT_TRUE(Eventually(
+        [&] { return server_.Get(&FakeServer::reads) >= reads + 3; }));
+  }
+
+  FakeServer server_;
+};
+
+using Set = std::set<std::string>;
+
+TEST(FeaturesSha, Vectors) {
+  EXPECT_EQ(FeaturesSha(std::vector<json>{}),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
+  EXPECT_EQ(FeaturesSha(std::vector<json>{{{"id", "only"}, {"version", 0}}}),
+            "03a55f20ac287349c236160cf813e321e0084e7c2cdef7cabf43374a85a971a8");
+  EXPECT_EQ(
+      ShaOfVersions({{"f3c1a2b4-1d2e-4c5b-9a8b-7c6d5e4f3a2b", 3},
+                   {"0a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d", 12},
+                   {"a0000000-0000-4000-8000-000000000000", 1}}),
+      "ffef4b48076b58be67b0abe8baa76b13915242208613701a2d3a8328e3eb4ef1");
+}
+
+// memcache_store.write_vectors. Before each, the store has read `last`.
+TEST_F(SharedStoreTest, WriteVectors) {
+  struct Case {
+    std::string name;
+    char update;  // Set, Feature or Delete
+    std::vector<std::string> incoming;
+    std::optional<std::vector<std::string>> last;
+    std::optional<std::vector<std::string>> stored;
+    std::optional<Set> writes;
+  };
+  for (const Case& c : std::vector<Case>{
+           {"first-set", 'S', {"ling:1", "orm:1"}, {}, {}, Set{"ling:1", "orm:1"}},
+           {"unchanged-in-another-order", 'S', {"orm:1", "ling:1"},
+            {{"ling:1", "orm:1"}}, {{"ling:1", "orm:1"}}, {}},
+           {"set-removes", 'S', {"ling:1"}, {{"ling:1", "orm:1"}},
+            {{"ling:1", "orm:1"}}, Set{"ling:1"}},
+           {"set-keeps-anothers-addition", 'S', {"ling:2"}, {{"ling:1"}},
+            {{"ling:1", "tofu:1"}}, Set{"ling:2", "tofu:1"}},
+           {"set-keeps-higher-versions", 'S', {"ling:1", "orm:2"},
+            {{"ling:5", "orm:1"}}, {{"ling:5", "orm:1"}}, Set{"ling:5", "orm:2"}},
+           {"empty-set", 'S', {}, {{"ling:1"}}, {{"ling:1"}}, Set{}},
+           {"feature-after-anothers-write", 'F', {"tofu:1"}, {{"ling:1"}},
+            {{"ling:2"}}, Set{"ling:2", "tofu:1"}},
+           {"older-feature", 'F', {"ling:1"}, {{"ling:2"}}, {{"ling:2"}}, {}},
+           {"feature-after-eviction", 'F', {"ling:2"}, {{"ling:1", "orm:1"}}, {},
+            Set{"ling:2", "orm:1"}},
+           {"feature-without-a-full-set", 'F', {"ling:1"}, {}, {}, {}},
+           {"delete-after-anothers-write", 'D', {"ling:1"}, {{"ling:1", "orm:1"}},
+            {{"ling:1", "orm:1", "tofu:1"}}, Set{"orm:1", "tofu:1"}},
+           {"delete-after-eviction", 'D', {"ling:1"}, {{"ling:1", "orm:1"}}, {},
+            Set{"orm:1"}},
+           {"delete-unknown", 'D', {"tofu:1"}, {{"ling:1"}}, {{"ling:1"}}, {}},
+       }) {
+    SCOPED_TRACE(c.name);
+    FakeServer server;
+    if (c.last) server.Set(*c.last);
+    Process process(&server, false, 60s);
+    server.SetText(c.stored ? std::optional(Fs(*c.stored).dump()) : std::nullopt);
+    const int reads = server.Get(&FakeServer::reads);
+    if (c.update == 'S') process.repository->NotifyFeatures(Fs(c.incoming));
+    if (c.update == 'F') process.repository->NotifyFeature(F(c.incoming[0]));
+    if (c.update == 'D') {
+      process.repository->NotifyDeleteFeature(F(c.incoming[0]));
+    }
+    ASSERT_TRUE(Eventually([&] {
+      return c.writes ? server.Get(&FakeServer::writes) == 1
+                      : server.Get(&FakeServer::reads) > reads;
+    }));
+    process.store.Close();
+    EXPECT_EQ(server.Get(&FakeServer::writes), c.writes ? 1 : 0);
+    if (c.writes) EXPECT_EQ(server.Held(), *c.writes);
+  }
+}
+
+TEST_F(SharedStoreTest, StoredFeaturesFirstAndNotWrittenBack) {
+  server_.Set({"ling:1", "orm:1"});
+  Process process(&server_);
+  EXPECT_EQ(process.repository->readiness(), Readiness::kReady);
+  EXPECT_EQ(process.Held(), (Set{"ling:1", "orm:1"}));
+  EXPECT_TRUE(process.store.connected());
+  // Another store's are not shared.
+  process.repository->NotifyFeatures(Fs({"juad:1"}), FeatureSource::kStore);
+  Settle();
+  EXPECT_EQ(server_.Get(&FakeServer::write_attempts), 0);
+}
+
+TEST_F(SharedStoreTest, KeepsPropertiesItDoesNotKnow) {
+  json feature = F("ling:1");
+  feature["shop"] = {{"name", "omu&co"}, {"empty", json::object()}};
+  server_.SetText(json::array({feature}).dump());
+  Process process(&server_);
+  process.repository->NotifyFeature(F("orm:1"));
+  ASSERT_TRUE(Eventually([&] { return server_.Get(&FakeServer::writes) == 1; }));
+  EXPECT_EQ(json::parse(*server_.Get(&FakeServer::item))[0], feature);
+}
+
+TEST_F(SharedStoreTest, ARefreshLoadsWhatOthersWrite) {
+  server_.Set({"ling:1"});
+  Process process(&server_);
+  server_.Set({"ling:2", "orm:1"});
+  ASSERT_TRUE(Eventually([&] { return process.Held() == Set{"ling:2", "orm:1"}; }));
+  Settle();
+  EXPECT_EQ(process.changes, 1);  // told once
+}
+
+// A write that merges in another process's feature, which the repository has
+// not been given.
+TEST_F(SharedStoreTest, Undelivered) {
+  server_.Set({"ling:1"});
+  Process process(&server_, false, 200ms);
+  server_.Set({"ling:3", "tofu:1"});
+  process.repository->NotifyFeatures(Fs({"ling:2"}));
+  EXPECT_TRUE(Eventually([&] { return process.Held() == Set{"ling:3", "tofu:1"}; }));
+  EXPECT_EQ(server_.Held(), (Set{"ling:3", "tofu:1"}));
+}
+
+TEST_F(SharedStoreTest, AFullSetWhileAttachingIsKeptAndWritten) {
+  server_.Set({"ling:1", "gone:1"});
+  std::atomic<bool> sent{false};
+  Process process(&server_, false, 20ms, false);
+  server_.after_read = [&] {
+    if (!sent.exchange(true)) {
+      process.repository->NotifyFeatures(Fs({"ling:2", "orm:1"}));
+    }
+  };
+  ASSERT_TRUE(process.store.Attach(process.target).ok());
+  ASSERT_TRUE(Eventually([&] { return server_.Held() == Set{"ling:2", "orm:1"}; }));
+  Settle();
+  EXPECT_EQ(process.Held(), (Set{"ling:2", "orm:1"}));
+  EXPECT_EQ(process.changes, 0);
+}
+
+TEST_F(SharedStoreTest, ASingleUpdateWhileAttaching) {
+  server_.Set({"ling:1", "orm:1"});
+  std::atomic<bool> sent{false};
+  Process process(&server_, false, 60s, false);
+  server_.after_read = [&] {
+    if (!sent.exchange(true)) process.repository->NotifyFeature(F("ling:2"));
+  };
+  ASSERT_TRUE(process.store.Attach(process.target).ok());
+  // Without waiting for the refresh interval.
+  EXPECT_TRUE(Eventually([&] { return process.Held() == Set{"ling:2", "orm:1"}; }));
+  EXPECT_EQ(process.repository->readiness(), Readiness::kReady);
+  EXPECT_EQ(server_.Held(), (Set{"ling:2", "orm:1"}));
+}
+
+TEST_F(SharedStoreTest, OutOfReachAtTheStart) {
+  server_.Set({"ling:1", "gone:1"});
+  server_.SetDown(true);
+  Process process(&server_);
+  EXPECT_FALSE(process.store.connected());
+  EXPECT_THAT(process.Log(), HasSubstr("down"));
+  process.repository->NotifyFeatures(Fs({"ling:2", "orm:1", "uni:1"}));
+  process.repository->NotifyFeature(F("orm:2"));
+  process.repository->NotifyDeleteFeature(F("uni:1"));
+  Settle();
+  EXPECT_EQ(process.Held(), (Set{"ling:2", "orm:2"}));
+  server_.SetDown(false);
+  // At the first read that succeeds, without another update.
+  EXPECT_TRUE(Eventually([&] { return server_.Held() == Set{"ling:2", "orm:2"}; }));
+  Settle();
+  EXPECT_EQ(process.Held(), (Set{"ling:2", "orm:2"}));
+}
+
+TEST_F(SharedStoreTest, OutOfReachWithOnlySingleUpdates) {
+  server_.Set({"ling:1", "orm:1"});
+  server_.SetDown(true);
+  Process process(&server_);
+  process.repository->NotifyFeature(F("ling:2"));
+  Settle();
+  server_.SetDown(false);
+  EXPECT_TRUE(Eventually([&] {
+    return server_.Held() == Set{"ling:2", "orm:1"} &&
+           process.Held() == Set{"ling:2", "orm:1"};
+  }));
+}
+
+TEST_F(SharedStoreTest, ARefreshNeverWritesWhatWasLost) {
+  Process process(&server_);
+  process.repository->NotifyFeatures(Fs({"ling:1"}));
+  ASSERT_TRUE(Eventually([&] { return server_.Held() == Set{"ling:1"}; }));
+  server_.SetText(std::nullopt);
+  Settle();
+  EXPECT_EQ(server_.Held(), Set{"none"});
+  EXPECT_EQ(process.Held(), Set{"ling:1"});
+  process.repository->NotifyFeature(F("orm:1"));
+  EXPECT_TRUE(Eventually([&] { return server_.Held() == Set{"ling:1", "orm:1"}; }));
+}
+
+TEST_F(SharedStoreTest, AWriteThatWasGivenUpIsNotUndone) {
+  server_.Set({"ling:1", "orm:1"});
+  Process process(&server_);
+  server_.before_write = [this] {
+    server_.SetText(server_.Get(&FakeServer::item));  // always another writer
+  };
+  process.repository->NotifyFeature(F("ling:2"));
+  ASSERT_TRUE(Eventually(
+      [&] { return process.Log().find("gave up") != std::string::npos; }));
+  EXPECT_EQ(server_.Get(&FakeServer::write_attempts), 3);
+  server_.Set({"ling:1", "orm:2"});
+  ASSERT_TRUE(Eventually([&] { return process.Held() == Set{"ling:2", "orm:2"}; }));
+  Settle();
+  EXPECT_EQ(process.Held(), (Set{"ling:2", "orm:2"}));
+  EXPECT_EQ(server_.Held(), (Set{"ling:1", "orm:2"}));  // a refresh only reads
+}
+
+TEST_F(SharedStoreTest, ARemovalThatWasGivenUp) {
+  for (const bool full_set : {false, true}) {
+    SCOPED_TRACE(full_set);
+    FakeServer server;
+    server.Set({"ling:1", "orm:1"});
+    Process process(&server);
+    std::atomic<bool> blocked{true};
+    server.before_write = [&] {
+      if (blocked) server.SetText(server.Get(&FakeServer::item));
+    };
+    const auto give_up = [&](auto update) {
+      const int attempts = server.Get(&FakeServer::write_attempts);
+      update();
+      ASSERT_TRUE(Eventually([&] {
+        return server.Get(&FakeServer::write_attempts) == attempts + 3;
+      }));
+    };
+    // Version 3 never reached the server either.
+    give_up([&] { process.repository->NotifyFeature(F("ling:3")); });
+    give_up([&] {
+      if (full_set) {
+        process.repository->NotifyFeatures(Fs({"orm:1"}));
+      } else {
+        process.repository->NotifyDeleteFeature(F("ling:3"));
+      }
+    });
+    server.Set({"ling:3", "orm:2"});
+    ASSERT_TRUE(Eventually([&] { return process.Held() == Set{"orm:2"}; }));
+    EXPECT_EQ(server.Held(), (Set{"ling:3", "orm:2"}));
+    // The next write removes it.
+    blocked = false;
+    process.repository->NotifyFeature(F("tofu:1"));
+    EXPECT_TRUE(Eventually([&] { return server.Held() == Set{"orm:2", "tofu:1"}; }));
+    EXPECT_EQ(process.Held(), (Set{"orm:2", "tofu:1"}));
+  }
+}
+
+TEST_F(SharedStoreTest, AGivenUpRemovalKeepsWhatWasMadeAgain) {
+  server_.Set({"ling:1", "orm:1"});
+  Process process(&server_);
+  std::atomic<bool> blocked{true};
+  server_.before_write = [&] {
+    if (blocked) server_.SetText(server_.Get(&FakeServer::item));
+  };
+  process.repository->NotifyDeleteFeature(F("ling:1"));
+  ASSERT_TRUE(Eventually(
+      [&] { return server_.Get(&FakeServer::write_attempts) == 3; }));
+  server_.Set({"ling:2", "orm:1"});  // another process stored a newer one
+  EXPECT_TRUE(Eventually([&] { return process.Held() == Set{"ling:2", "orm:1"}; }));
+}
+
+TEST_F(SharedStoreTest, ADeletionLeavesAFeatureMadeAgainWithTheKey) {
+  json again = F("new:1");
+  again["key"] = "ling";
+  server_.SetText(json::array({again, F("orm:1")}).dump());
+  Process process(&server_);
+  process.repository->NotifyDeleteFeature({{"id", "ling"}, {"key", "ling"}});
+  Settle();
+  EXPECT_EQ(server_.Held(), (Set{"new:1", "orm:1"}));
+  process.repository->NotifyDeleteFeature({{"key", "ling"}});
+  EXPECT_TRUE(Eventually([&] { return server_.Held() == Set{"orm:1"}; }));
+}
+
+TEST_F(SharedStoreTest, TooLargeIsTriedOnce) {
+  Process process(&server_);
+  server_.too_large = true;
+  process.repository->NotifyFeatures(Fs({"ling:1"}));
+  ASSERT_TRUE(Eventually(
+      [&] { return process.Log().find("too large") != std::string::npos; }));
+  EXPECT_EQ(server_.Get(&FakeServer::write_attempts), 1);
+}
+
+TEST_F(SharedStoreTest, UnreadableIsIgnoredThenReplaced) {
+  for (const char* const text : {"null", "{", "{}", "[1]", "\"ling\""}) {
+    FakeServer server;
+    server.SetText(text);
+    Process process(&server);
+    EXPECT_EQ(process.repository->readiness(), Readiness::kNotReady) << text;
+    process.repository->NotifyFeatures(Fs({"ling:1"}));
+    EXPECT_TRUE(Eventually([&] {
+      return server.Get(&FakeServer::writes) == 1;
+    })) << text;
+    EXPECT_EQ(server.Held(), Set{"ling:1"});
+  }
+}
+
+TEST_F(SharedStoreTest, SeveralProcessesAtOnce) {
+  server_.Set({});
+  std::vector<std::unique_ptr<Process>> processes;
+  for (int i = 0; i < 4; ++i) {
+    // Enough attempts for none to be given up, however slow this is.
+    processes.push_back(
+        std::make_unique<Process>(&server_, false, 20ms, true, 100000));
+  }
+  std::vector<std::thread> threads;
+  for (int i = 0; i < 4; ++i) {
+    threads.emplace_back([&processes, i] {
+      for (int version = 1; version <= 25; ++version) {
+        processes[i]->repository->NotifyFeature(
+            F("f" + std::to_string(i) + ":" + std::to_string(version)));
+      }
+    });
+  }
+  for (std::thread& thread : threads) thread.join();
+  const Set all = {"f0:25", "f1:25", "f2:25", "f3:25"};
+  EXPECT_TRUE(Eventually([&] { return server_.Held() == all; }));
+  for (const auto& process : processes) {
+    EXPECT_TRUE(Eventually([&] { return process->Held() == all; }));
+  }
+}
+
+TEST_F(SharedStoreTest, ClosingStopsWritesAndWaits) {
+  server_.Set({"ling:1"});
+  auto store = std::make_unique<SharedStore>(
+      SharedStoreOptions{"fake", "p", 60s, 10, 60s}, [this](const std::string&) {
+        return std::make_unique<FakeBackend>(&server_);
+      });
+  Process process(&server_, false, 60s, false);
+  ASSERT_TRUE(store->Attach(process.target).ok());
+  EXPECT_FALSE(store->Attach(process.target).ok());  // already in use
+  server_.SetDown(true);
+  const int reads = server_.Get(&FakeServer::reads);
+  process.repository->NotifyFeature(F("ling:2"));
+  ASSERT_TRUE(Eventually([&] { return server_.Get(&FakeServer::reads) > reads; }));
+  const auto start = std::chrono::steady_clock::now();
+  store->Close();
+  store->Close();
+  EXPECT_LT(std::chrono::steady_clock::now() - start, 5s);
+  server_.SetDown(false);
+  process.repository->NotifyFeature(F("ling:3"));
+  std::this_thread::sleep_for(30ms);
+  EXPECT_EQ(server_.Held(), Set{"ling:1"});
+  // It can be attached again, as a provider can be registered again.
+  EXPECT_TRUE(store->Attach(process.target).ok());
+}
+
+TEST_F(SharedStoreTest, ClosingFromAListener) {
+  server_.Set({"ling:1"});
+  Process process(&server_);
+  std::atomic<bool> closed{false};
+  process.repository->AddFeaturesChangedListener([&](const auto&) {
+    process.store.Close();
+    closed = true;
+  });
+  server_.Set({"ling:2"});
+  EXPECT_TRUE(Eventually([&] { return closed.load(); }));
+  // The thread was left to finish.
+  std::this_thread::sleep_for(50ms);
+}
+
+TEST_F(SharedStoreTest, Refuses) {
+  Process process(&server_, false, 20ms, false);
+  process.target.api_key = "";
+  EXPECT_FALSE(process.store.Attach(process.target).ok());
+  process.target.api_key = "default/isaan/lingorm";
+  process.target.client_evaluated = false;
+  EXPECT_FALSE(process.store.Attach(process.target).ok());
+  for (const auto interval : {0ms, -1ms}) {
+    EXPECT_FALSE(CheckSharedStoreOptions({"fake", "p", 1ms, 1, interval}).ok());
+  }
+}
+
+TEST_F(SharedStoreTest, ReadOnlyFollowsTheStoreAndNeverWrites) {
+  server_.Set({"ling:5", "orm:1"});
+  Process process(&server_, true);
+  EXPECT_EQ(process.Held(), (Set{"ling:5", "orm:1"}));
+  // The only source, so it wins whatever the versions.
+  server_.Set({"ling:3", "tofu:1"});
+  EXPECT_TRUE(Eventually([&] { return process.Held() == Set{"ling:3", "tofu:1"}; }));
+  EXPECT_EQ(process.changes, 1);
+
+  // A failing, empty or unreadable store changes nothing.
+  server_.SetDown(true);
+  Settle();
+  server_.SetDown(false);
+  for (const std::optional<std::string> text :
+       {std::optional<std::string>(), std::optional<std::string>("null")}) {
+    server_.SetText(text);
+    Settle();
+    EXPECT_EQ(process.Held(), (Set{"ling:3", "tofu:1"}));
+    EXPECT_EQ(process.repository->readiness(), Readiness::kReady);
+  }
+  process.repository->NotifyFeature(F("uni:1"));
+  Settle();
+  EXPECT_EQ(server_.Get(&FakeServer::write_attempts), 0);
+  server_.Set({});
+  EXPECT_TRUE(Eventually([&] { return process.Held().empty(); }));
+}
+
+TEST_F(SharedStoreTest, ReadOnlyTakesAFeatureMadeAgain) {
+  server_.Set({"ling:7"});
+  Process process(&server_, true);
+  json old = F("ling:7"), again = F("new:1");
+  again["key"] = "ling";
+  // A store appends what it adds.
+  server_.SetText(json::array({old, again}).dump());
+  EXPECT_TRUE(Eventually([&] { return process.Held() == Set{"new:1"}; }));
+}
+
+}  // namespace
+}  // namespace featurehub::internal
+
+namespace featurehub::testing {
+namespace {
+
+struct MemoryStore : FeatureStore {
+  MemoryStore(std::string value, bool is_shared, int version)
+      : features(nlohmann::json::array(
+            {Feature("1", "kwong", version, "STRING", std::move(value))})),
+        is_shared(is_shared) {}
+  absl::Status Attach(const FeatureStoreTarget& target) override {
+    read_only = target.read_only;
+    environment = target.environment_id;
+    if (is_shared && target.read_only) {
+      target.repository->impl().ReplaceWithStored(features);
+    } else {
+      target.repository->NotifyFeatures(features, FeatureSource::kStore);
+    }
+    return absl::OkStatus();
+  }
+  void Close() override { ++closes; }
+  bool shared() const override { return is_shared; }
+  nlohmann::json features;
+  bool is_shared;
+  bool read_only = false;
+  std::string environment;
+  int closes = 0;
+};
+
+TEST(ReadOnly, ConfigurationAndOrder) {
+  ::setenv("FEATUREHUB_EDGE_URL", "http://127.0.0.1:1", 1);
+  ::setenv("FEATUREHUB_CONNECT_TYPE", "keep-silent", 1);
+  const auto shared = std::make_shared<MemoryStore>("shared", true, 1);
+  const auto other = std::make_shared<MemoryStore>("other", false, 9);
+  ProviderOptions options;
+  options.read_only = true;
+  options.stores = {shared, other};
+  options.log = [](LogLevel, std::string_view) {};
+  EXPECT_FALSE(FeatureHubProvider::Create(options).ok());  // no key
+  for (const char* const bad :
+       {"default/isaan/lingorm", "ling*orm", "default//ling*orm"}) {
+    options.api_key = bad;
+    EXPECT_FALSE(FeatureHubProvider::Create(options).ok()) << bad;
+  }
+  options.api_key = "";
+  ::setenv("FEATUREHUB_SERVER_API_KEY", kServerKey, 1);
+  EXPECT_FALSE(FeatureHubProvider::Create(options).ok());
+  ::setenv("FEATUREHUB_CLIENT_API_KEY", kClientKey, 1);
+  const auto provider = Make(options);
+  ASSERT_TRUE(provider->Init(User("ling")).ok());
+  EXPECT_EQ(Read(*provider, "kwong", User("ling")), "shared");
+  EXPECT_TRUE(shared->read_only);
+  EXPECT_EQ(shared->environment, "isaan");
+
+  options.stores = {other};
+  EXPECT_FALSE(FeatureHubProvider::Create(options).ok());
+  options.stores = {shared, shared};
+  EXPECT_FALSE(FeatureHubProvider::Create(options).ok());
+  // It has to be asked for.
+  ::unsetenv("FEATUREHUB_EDGE_URL");
+  options.stores = {shared};
+  options.read_only = false;
+  options.api_key = kClientKey;
+  EXPECT_FALSE(FeatureHubProvider::Create(options).ok());
+}
+
+TEST(Stores, AreClosedOnRejectionAndShutdown) {
+  struct Empty : MemoryStore {
+    Empty() : MemoryStore("", true, 1) {}
+    absl::Status Attach(const FeatureStoreTarget&) override {
+      return absl::OkStatus();
+    }
+  };
+  TestServer server(
+      [](const Request&, int, TestServer::Reply& r) { r.Send(401); });
+  const auto store = std::make_shared<Empty>();
+  ProviderOptions options = PollingOptions(server, 60s);
+  options.stores = {store};
+  const auto provider = Make(options);
+  EXPECT_FALSE(provider->Init(User("ling")).ok());
+  EXPECT_EQ(store->closes, 1);
+}
+
+}  // namespace
+}  // namespace featurehub::testing

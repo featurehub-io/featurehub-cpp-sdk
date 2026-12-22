@@ -63,6 +63,32 @@ if(FEATUREHUB_LOCAL_YAML)
   FetchContent_MakeAvailable(yaml-cpp)
 endif()
 
+if(FEATUREHUB_REDIS)
+  add_library(featurehub_hiredis INTERFACE)
+  find_package(hiredis CONFIG QUIET)
+  if(TARGET hiredis::hiredis)
+    target_link_libraries(featurehub_hiredis INTERFACE hiredis::hiredis)
+  else()
+    # A function, to keep these settings from other projects.
+    function(featurehub_fetch_hiredis)
+      # Without it hiredis's options ignore the variables.
+      set(CMAKE_POLICY_DEFAULT_CMP0077 NEW)
+      set(DISABLE_TESTS ON)
+      set(ENABLE_SSL OFF)
+      set(BUILD_SHARED_LIBS OFF)
+      # Its headers are included as <hiredis/hiredis.h>, as when installed.
+      set(parent ${FETCHCONTENT_BASE_DIR}/featurehub_hiredis)
+      FetchContent_Declare(hiredis
+        URL https://github.com/redis/hiredis/archive/refs/tags/v1.3.0.tar.gz
+        SOURCE_DIR ${parent}/hiredis)
+      FetchContent_MakeAvailable(hiredis)
+      target_include_directories(featurehub_hiredis SYSTEM INTERFACE ${parent})
+      target_link_libraries(featurehub_hiredis INTERFACE hiredis)
+    endfunction()
+    featurehub_fetch_hiredis()
+  endif()
+endif()
+
 if(FEATUREHUB_BUILD_TESTS)
   set(INSTALL_GTEST OFF)
   FetchContent_Declare(googletest

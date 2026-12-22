@@ -71,6 +71,13 @@ struct ProviderOptions {
   std::vector<std::shared_ptr<ValueInterceptor>> interceptors;
   std::vector<std::shared_ptr<FeatureStore>> stores;
 
+  // Gets features from a shared store (Redis or Memcache) alone, without
+  // connecting to FeatureHub or writing to the store. Another process has to
+  // keep the store up to date. It needs a client-evaluated api_key, which names
+  // the environment and is sent nowhere; edge_url and the settings of the
+  // connection are ignored.
+  bool read_only = false;
+
   // Replaces the connection to FeatureHub with another source of features.
   TransportFactory transport_factory;
   // For a transport_factory without an api_key: the source evaluates the

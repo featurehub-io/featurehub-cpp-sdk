@@ -711,15 +711,15 @@ TEST(Provider, CustomTransport) {
 
 TEST(Provider, StoresComeBeforeTheConnection) {
   struct Store : FeatureStore {
-    absl::Status Attach(FeatureRepository& repository) override {
-      repository.NotifyFeatures(json::array({Feature("s", "kwong", 0, "STRING", "stored"),
+    absl::Status Attach(const FeatureStoreTarget& target) override {
+      target.repository->NotifyFeatures(json::array({Feature("s", "kwong", 0, "STRING", "stored"),
                                  Feature("t", "only-stored", 0, "STRING", "x")}),
                                 FeatureSource::kStore);
       return absl::OkStatus();
     }
   };
   struct Broken : FeatureStore {
-    absl::Status Attach(FeatureRepository&) override {
+    absl::Status Attach(const FeatureStoreTarget&) override {
       throw std::runtime_error("juad");
     }
   };
@@ -742,8 +742,8 @@ TEST(Provider, StoresComeBeforeTheConnection) {
 
 TEST(Provider, AskingAgainWhenOnlyAStoreHasAnswered) {
   struct Store : FeatureStore {
-    absl::Status Attach(FeatureRepository& repository) override {
-      repository.NotifyFeatures(
+    absl::Status Attach(const FeatureStoreTarget& target) override {
+      target.repository->NotifyFeatures(
           json::array({Feature("1", "kwong", 0, "STRING", "stored")}),
           FeatureSource::kStore);
       return absl::OkStatus();
@@ -765,6 +765,27 @@ TEST(Provider, AskingAgainWhenOnlyAStoreHasAnswered) {
   EXPECT_TRUE(Eventually(
       [&] { return Read(*provider, "kwong", User("ling")) == "pastry"; }));
   EXPECT_EQ(server.request_count(), 2);
+}
+
+// A store's features are for every context.
+TEST(Provider, AStoreAnswersAContextChange) {
+  FakeSource source;
+  source.on_start = [](FakeSource& s) {
+    s.repository->NotifyFeatures(
+        json::array({Feature("1", "kwong", 1, "STRING", "first")}));
+  };
+  source.on_context = [](FakeSource& s) {
+    s.repository->NotifyFeatures(
+        json::array({Feature("1", "kwong", 2, "STRING", "stored")}),
+        FeatureSource::kStore);
+  };
+  ProviderOptions options = FakeOptions(source);
+  options.send_context = true;
+  const auto provider = Make(options);
+  ASSERT_TRUE(provider->Init(User("ling")).ok());
+  const auto start = std::chrono::steady_clock::now();
+  EXPECT_EQ(Read(*provider, "kwong", User("orm")), "stored");
+  EXPECT_LT(std::chrono::steady_clock::now() - start, 1s);
 }
 
 TEST(Provider, ConnectionEventListeners) {
