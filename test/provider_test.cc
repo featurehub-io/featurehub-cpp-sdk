@@ -333,6 +333,96 @@ TEST(Provider, ShuttingDownFromAListener) {
   EXPECT_TRUE(Eventually([&] { return done.load(); }));
 }
 
+TEST(Provider, ReportsChangesWithoutANewVersion) {
+  const auto pastry = [](json changes = json::object()) {
+    json feature = Feature("1", "kwong", 3, "STRING", "tofu");
+    feature.update(changes);
+    return feature;
+  };
+  for (const json& change :
+       {json{{"value", "char-siu"}}, json{{"l", true}}, json{{"v", "fiona"}},
+        json{{"type", "JSON"}}, json{{"id", "x"}}}) {
+    for (const bool full_set : {true, false}) {
+      SCOPED_TRACE(change.dump() + (full_set ? " in a set" : " alone"));
+      FakeSource source;
+      source.on_start = [&](FakeSource& s) {
+        s.repository->NotifyFeatures(
+            json::array({pastry(), Feature("2", "orm", 1, "STRING", "uni")}));
+      };
+      const auto provider = Make(FakeOptions(source));
+      EventLog log(*provider);
+      ASSERT_TRUE(provider->Init(User("ling")).ok());
+      for (int i = 0; i < 2; ++i) {
+        if (full_set) {
+          source.repository->NotifyFeatures(json::array(
+              {pastry(change), Feature("2", "orm", 1, "STRING", "uni")}));
+        } else {
+          source.repository->NotifyFeature(pastry(change));
+        }
+      }
+      EXPECT_THAT(log.events(), ElementsAre("READY", "CHANGED kwong"));
+    }
+  }
+}
+
+TEST(Provider, DoesNotReportAnotherContextsValues) {
+  FakeSource source;
+  source.on_start = source.on_context = [](FakeSource& s) {
+    const SourceContext context = s.repository->CurrentContext();
+    json feature = Feature("1", "who", 1, "STRING", context.header);
+    feature["v"] = context.header;
+    s.repository->NotifyFeatures(json::array({feature}),
+                                 FeatureSource::kFeatureHub, context.generation);
+  };
+  ProviderOptions options = FakeOptions(source);
+  options.send_context = true;
+  const auto provider = Make(options);
+  EventLog log(*provider);
+  ASSERT_TRUE(provider->Init(User("ling")).ok());
+  EXPECT_EQ(Read(*provider, "who", User("orm")), "userkey=orm");
+  EXPECT_THAT(log.events(), ElementsAre("READY"));
+}
+
+TEST(Provider, ATransportThatThrows) {
+  struct Throwing : Transport {
+    explicit Throwing(std::shared_ptr<FeatureRepository> r)
+        : repository(std::move(r)) {}
+    void Start() override {
+      repository->NotifyFeatures(
+          json::array({Feature("1", "kwong", 1, "STRING", "pastry")}));
+    }
+    void RefreshIfStale(std::chrono::milliseconds) override {
+      throw std::runtime_error("juad");
+    }
+    void ContextChanged() override { throw 7; }
+    void Close() override {}
+    std::shared_ptr<FeatureRepository> repository;
+  };
+  for (const bool send_context : {false, true}) {
+    std::atomic<int> logged{0};
+    ProviderOptions options;
+    options.send_context = send_context;
+    options.wait_for_ready = 100ms;
+    options.log = [&logged](LogLevel level, std::string_view) {
+      if (level >= LogLevel::kWarning) ++logged;
+    };
+    options.transport_factory = [](const TransportTarget& target) {
+      return std::make_unique<Throwing>(target.repository);
+    };
+    const auto provider = Make(options);
+    ASSERT_TRUE(provider->Init(User("ling")).ok());
+    const auto details =
+        *provider->GetStringEvaluation("kwong", "always wonder", User("ling"));
+    EXPECT_EQ(details->GetValue(), "pastry");
+    EXPECT_FALSE(details->GetErrorCode());
+    EXPECT_EQ(logged, 1);
+    if (send_context) {
+      EXPECT_FALSE(provider->SetContext(User("orm")).ok());
+      EXPECT_EQ(logged, 2);
+    }
+  }
+}
+
 TEST(Provider, CustomTransport) {
   FakeSource source;
   const auto notify = [](FakeSource& s) {

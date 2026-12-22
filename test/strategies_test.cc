@@ -154,6 +154,24 @@ TEST(Strategies, UnknownTypesAndNullFieldsNeverFail) {
   EXPECT_EQ(by_percentage->strategy->id, "c");
 }
 
+// rollout-strategies.yaml mixed_ip_vectors, with the values in both orders.
+TEST(Strategies, AnInvalidIpBlockAmongTheValues) {
+  for (const char* const invalid : {"2001:db8::/32", "10.0.0.0/33", "kwong"}) {
+    for (const json& values : {json::array({invalid, "10.0.0.0/8"}),
+                               json::array({"10.0.0.0/8", invalid})}) {
+      SCOPED_TRACE(values.dump());
+      const auto matches = [&values](const char* conditional, const char* ip) {
+        return Matches("IP_ADDRESS", conditional, values, std::string(ip));
+      };
+      EXPECT_TRUE(matches("EQUALS", "10.1.1.1"));
+      EXPECT_TRUE(matches("INCLUDES", "10.1.1.1"));
+      EXPECT_FALSE(matches("EQUALS", "8.8.8.8"));
+      EXPECT_FALSE(matches("NOT_EQUALS", "8.8.8.8"));
+      EXPECT_FALSE(matches("EXCLUDES", "8.8.8.8"));
+    }
+  }
+}
+
 // A malformed attribute must not be dropped, or the strategy would match more.
 TEST(Strategies, MalformedAttributesDoNotMatch) {
   const auto feature = FeatureState::FromJson(

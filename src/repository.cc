@@ -23,7 +23,18 @@ bool Replaces(const FeatureState& incoming, const FeatureState& held,
   // At the same version, the context or the source may have changed.
   return incoming.value != held.value ||
          incoming.strategy_id != held.strategy_id || incoming.id != held.id ||
-         incoming.type != held.type;
+         incoming.type != held.type || incoming.locked != held.locked;
+}
+
+// Whether to tell listeners that a feature was replaced. Another context's
+// value is expected to differ, and is not a change to the feature.
+bool IsChange(const FeatureState& now, const FeatureState& before,
+              bool same_context) {
+  if (&now == &before) return false;
+  return now.version != before.version || now.id != before.id ||
+         now.type != before.type || now.locked != before.locked ||
+         (same_context && (now.value != before.value ||
+                           now.strategy_id != before.strategy_id));
 }
 
 }  // namespace
@@ -194,11 +205,11 @@ NotifyResult FeatureRepository::NotifyFeatures(
               ? held->second
               : std::make_shared<const FeatureState>(std::move(feature));
     }
+    const bool same_context = r.held_generation_ == r.context_.generation;
     for (const auto& [key, feature] : updated) {
       const auto held = r.features_.find(key);
       if (held == r.features_.end() ||
-          held->second->version != feature->version ||
-          held->second->id != feature->id) {
+          IsChange(*feature, *held->second, same_context)) {
         changed.push_back(key);
       }
     }
@@ -249,8 +260,7 @@ NotifyResult FeatureRepository::NotifyFeature(
       return NotifyResult::kApplied;
     }
     const bool changed = held == r.features_.end() ||
-                         held->second->version != feature->version ||
-                         held->second->id != feature->id;
+                         IsChange(*feature, *held->second, true);
     r.features_[key] = std::make_shared<const FeatureState>(*std::move(feature));
     if (changed && r.received_features_) r.PostFeaturesChanged({key});
   }
@@ -281,7 +291,8 @@ NotifyResult FeatureRepository::NotifyDeleteFeature(
     const auto it = std::find_if(
         r.features_.begin(), r.features_.end(), [&](const auto& entry) {
           // One with the key and another id was made since.
-          return id.empty() ? entry.first == key : entry.second->id == id;
+          return id.empty() || entry.second->id.empty() ? entry.first == key
+                                                        : entry.second->id == id;
         });
     if (it == r.features_.end()) return NotifyResult::kApplied;
     const std::string deleted = it->first;

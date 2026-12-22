@@ -295,8 +295,36 @@ class FeatureHubProvider::Core : public std::enable_shared_from_this<Core> {
 
   // Makes `context` the source's, and waits for its features. False if they
   // are not held by the deadline, or cannot be.
-  static bool HoldContext(Session& session, const Attributes& context,
-                          Clock::time_point deadline, bool ask_again);
+  bool HoldContext(Session& session, const Attributes& context,
+                   Clock::time_point deadline, bool ask_again) const;
+
+  // Calls the session's transport, if it has one yet. A custom one can throw:
+  // that is logged, and the features held are used.
+  template <typename Call>
+  void AskTransport(const Session& session, Call call) const {
+    Transport* transport = nullptr;
+    {
+      const std::lock_guard<std::mutex> lock(mutex_);
+      transport = session.transport.get();
+    }
+    if (transport == nullptr) return;
+    std::string error = "an unknown exception was thrown";
+    try {
+      call(*transport);
+      return;
+    } catch (const std::exception& e) {
+      error = e.what();
+    } catch (...) {  // logged below
+    }
+    config_.options.log(LogLevel::kError,
+                        absl::StrCat("the transport failed: ", error));
+  }
+  void RefreshIfStale(const Session& session,
+                      std::chrono::milliseconds max_wait) const {
+    AskTransport(session, [max_wait](Transport& transport) {
+      transport.RefreshIfStale(max_wait);
+    });
+  }
 
   const internal::Config config_;
 
@@ -529,24 +557,25 @@ void FeatureHubProvider::Core::CloseSession(Session& session) {
 bool FeatureHubProvider::Core::HoldContext(Session& session,
                                            const Attributes& context,
                                            Clock::time_point deadline,
-                                           bool ask_again) {
+                                           bool ask_again) const {
   FeatureRepository::Impl& repository = session.repository->impl();
+  const auto context_changed = [](Transport& transport) {
+    transport.ContextChanged();
+  };
   const bool changed = repository.ChangeContext(context);
   if (repository.HoldsCurrentContext()) {
     // They may be a store's, and the source's request have failed.
-    if (ask_again && !repository.stopped() && session.transport != nullptr) {
-      session.transport->ContextChanged();
+    if (ask_again && !repository.stopped()) {
+      AskTransport(session, context_changed);
     }
     return true;
   }
   if (repository.stopped()) return false;
-  if (session.transport != nullptr) {
-    if (changed || ask_again) {
-      session.transport->ContextChanged();
-    } else {
-      // When polling passively, resolutions are what retries a failure.
-      session.transport->RefreshIfStale(std::chrono::milliseconds(0));
-    }
+  if (changed || ask_again) {
+    AskTransport(session, context_changed);
+  } else {
+    // When polling passively, resolutions are what retries a failure.
+    RefreshIfStale(session, std::chrono::milliseconds(0));
   }
   return repository.WaitForFeatures(deadline);
 }
@@ -590,6 +619,8 @@ std::unique_ptr<ResolutionDetails<T>> FeatureHubProvider::Core::Resolve(
                           repository.failure_message());
     }
     if (readiness == Readiness::kNotReady) {
+      // When polling passively, only a resolution retries a failed request.
+      RefreshIfStale(*session, std::chrono::milliseconds(0));
       return not_ready("no features have arrived yet");
     }
     const absl::StatusOr<Attributes> context =
@@ -610,12 +641,10 @@ std::unique_ptr<ResolutionDetails<T>> FeatureHubProvider::Core::Resolve(
         return not_ready("the features for this context have not arrived");
       }
     }
-    if (session->transport != nullptr) {
-      session->transport->RefreshIfStale(
-          std::max(std::chrono::milliseconds(0),
-                   std::chrono::duration_cast<std::chrono::milliseconds>(
-                       deadline - Clock::now())));
-    }
+    RefreshIfStale(*session,
+                   std::max(std::chrono::milliseconds(0),
+                            std::chrono::duration_cast<std::chrono::milliseconds>(
+                                deadline - Clock::now())));
     return ResolveFromEvaluation(
         flag, std::move(default_value),
         repository.impl().Evaluate(flag, *context,

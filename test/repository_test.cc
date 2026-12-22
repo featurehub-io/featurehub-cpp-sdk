@@ -134,6 +134,24 @@ TEST_F(RepositoryTest, InvalidPayloadsChangeNothing) {
   EXPECT_FALSE(Has("orm"));
 }
 
+TEST_F(RepositoryTest, ADeleteIsMatchedByIdIfBothHaveOne) {
+  json without_id = Feature("", "orm", 1, "STRING", "a");
+  without_id.erase("id");
+  repository_.NotifyFeatures(
+      json::array({Feature("2", "ling", 1, "STRING", "a"), without_id}));
+  const auto held = [this](const char* key) {
+    return repository_.impl().Evaluate(key, {}, {}).feature != nullptr;
+  };
+  repository_.NotifyDeleteFeature({{"key", "ling"}, {"id", "1"}});
+  EXPECT_TRUE(held("ling"));  // made again since
+  repository_.NotifyDeleteFeature({{"key", "ling"}, {"id", "2"}});
+  EXPECT_FALSE(held("ling"));
+  repository_.NotifyDeleteFeature({{"id", "9"}});
+  EXPECT_TRUE(held("orm"));
+  repository_.NotifyDeleteFeature({{"key", "orm"}, {"id", "9"}});
+  EXPECT_FALSE(held("orm"));
+}
+
 TEST_F(RepositoryTest, SingleUpdatesAndDeletes) {
   repository_.NotifyFeatures(json::array({Feature("1", "ling", 1, "STRING", "uni")}));
   repository_.NotifyFeature(Feature("2", "orm", 1, "STRING", "tofu"));

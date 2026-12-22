@@ -103,6 +103,28 @@ TEST(Polling, APassiveFailureWaitsOutTheInterval) {
   EXPECT_EQ(server.request_count(), 2);
 }
 
+// Only reads ask for features, so they have to when there are none.
+TEST(Polling, PassiveRecoversFromAFailedStart) {
+  for (const char* const key : {kClientKey, kServerKey}) {
+    TestServer server([](const Request&, int n, Reply& r) {
+      n < 3 ? r.Send(503) : r.Send(200, kPastry);
+    });
+    ProviderOptions options =
+        PollingOptions(server, 200ms, key, ConnectMode::kPassivePolling);
+    options.wait_for_ready = 100ms;
+    const auto provider = Make(options);
+    EventLog log(*provider);
+    EXPECT_FALSE(provider->Init(User("ling")).ok());
+    for (int i = 0; i < 20; ++i) Read(*provider, "kwong", User("ling"));
+    EXPECT_LE(server.request_count(), 2);  // at most once an interval
+    EXPECT_TRUE(Eventually(
+        [&] { return Read(*provider, "kwong", User("ling")) == "pastry"; }));
+    EXPECT_EQ(log.events(),
+              (std::vector<std::string>{"ERROR GENERAL", "READY"}));
+    EXPECT_EQ(server.request_count(), 3);
+  }
+}
+
 TEST(Polling, Etags) {
   TestServer server([](const Request&, int n, Reply& r) {
     if (n == 1) {
