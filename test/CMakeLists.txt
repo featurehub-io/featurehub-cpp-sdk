@@ -10,6 +10,7 @@ add_executable(featurehub_test
   provider_test.cc
   regex_semver_test.cc
   repository_test.cc
+  shared_store_test.cc
   strategies_test.cc
   streaming_test.cc
   test_server.cc)
@@ -22,4 +23,11 @@ if(FEATUREHUB_LOCAL_YAML)
   target_sources(featurehub_test PRIVATE local_yaml_test.cc)
   target_link_libraries(featurehub_test PRIVATE featurehub_local_yaml)
 endif()
-gtest_discover_tests(featurehub_test PROPERTIES TIMEOUT 60)
+if(FEATUREHUB_REDIS AND FEATUREHUB_MEMCACHE)
+  # Skipped unless TEST_REDIS and TEST_MEMCACHE give servers, as host:port.
+  target_sources(featurehub_test PRIVATE store_servers_test.cc)
+  target_link_libraries(featurehub_test PRIVATE
+    featurehub_redis featurehub_memcache featurehub_hiredis)
+endif()
+gtest_discover_tests(featurehub_test PROPERTIES TIMEOUT 60
+  DISCOVERY_TIMEOUT 60)

@@ -31,6 +31,9 @@ std::optional<std::chrono::milliseconds> ParseDuration(std::string_view text);
 
 LogHandler DefaultLog();
 
+// The environment an API key is for, or a placeholder if it does not say.
+std::string EnvironmentId(std::string_view api_key);
+
 // Fills in the URL and API key from the environment, and checks them.
 absl::Status ResolveEdge(std::string* edge_url, std::string* api_key);
 absl::Status CheckHeaders(const std::map<std::string, std::string>& headers);

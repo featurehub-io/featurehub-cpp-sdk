@@ -10,6 +10,7 @@ features through OpenFeature; there is no separate FeatureHub client API.
   other SDKs
 - Change events, interceptors, feature stores, custom transports
 - Updating features from code
+- Optional Redis and Memcache stores, which share features between processes
 - An optional local YAML file, for development and tests
 
 It needs C++17, libcurl 7.68 or later, and Linux or macOS.
@@ -74,6 +75,9 @@ downloaded and built, unless your project already defines the target
 `openfeature::sdk`.
 
 Set `FEATUREHUB_LOCAL_YAML` to `OFF` to leave out the YAML library and yaml-cpp.
+Set `FEATUREHUB_REDIS` or `FEATUREHUB_MEMCACHE` to `ON`, before
+`FetchContent_MakeAvailable`, for `featurehub::redis` (which uses hiredis) or
+`featurehub::memcache`.
 
 ### Bazel
 
@@ -96,8 +100,8 @@ git_override(
 )
 ```
 
-Depend on `@featurehub_openfeature//:openfeature`, and
-`@featurehub_openfeature//:local_yaml` for the YAML file. Build with
+Depend on `@featurehub_openfeature//:openfeature`. The YAML file and the stores
+are `:local_yaml`, `:redis` and `:memcache` in the same package. Build with
 `--cxxopt=-std=c++17` or later.
 
 ## Which API key
@@ -257,6 +261,65 @@ The interceptor overrides the values of features FeatureHub has. The store
 creates the features themselves, so with both, and no Edge URL or API key, the
 provider works without FeatureHub.
 
+## Sharing features between processes
+
+With a Redis or Memcache store, the processes that use an environment share its
+features. A process starts with the stored features, before FeatureHub answers,
+and gets the updates that others write even if its own connection fails.
+
+```cpp
+#include "featurehub/redis_store.h"
+
+featurehub::RedisStoreOptions redis;
+redis.host = "redis.internal";
+redis.password = "...";
+auto store = featurehub::RedisFeatureStore::Create(redis);
+if (store.ok()) options.stores.push_back(*store);
+```
+
+```cpp
+#include "featurehub/memcache_store.h"
+
+featurehub::MemcacheStoreOptions memcache;
+memcache.host = "memcache.internal";
+auto store = featurehub::MemcacheFeatureStore::Create(memcache);
+if (store.ok()) options.stores.push_back(*store);
+```
+
+- They need a client-evaluated API key: features evaluated for one user cannot be
+  shared.
+- FeatureHub's other SDKs use the same format, so processes in several languages
+  can share a store. Give them all the same `prefix`.
+- Updates are written as they arrive. What other processes have written is read
+  every 5 minutes, or `refresh_interval`.
+- If the server is out of reach, the store logs it, carries on without, and tries
+  again.
+- Redis Cluster is not supported. For TLS or a Unix socket, `redis.connect`
+  returns a connection you have made with hiredis.
+- Memcache's largest item, 1 MB unless you raise it with `-I`, has to hold all of
+  the features. TLS and SASL are not supported.
+- A store works for one registered provider at a time, and has a thread of its
+  own: a process that forks has to register its provider after it does.
+
+### Without connecting to FeatureHub
+
+```cpp
+options.read_only = true;
+```
+
+A read-only provider gets its features from its Redis or Memcache store alone. It
+never connects to FeatureHub and never writes to the store, so in Redis a user
+that can only run `GET` and `MGET` is enough. It looks for changes every 5
+seconds, or `refresh_interval`.
+
+**Some other process has to keep the store up to date**: one that uses the same
+store without `read_only`, for the same environment and prefix. Without one, the
+provider is not ready, or keeps the features it last read.
+
+It still needs the client-evaluated `api_key` (or `FEATUREHUB_CLIENT_API_KEY`), in
+its full form, `default/<environment id>/<key>`, to find the environment's
+features. The key is not sent anywhere.
+
 ## Other sources of features
 
 A `FeatureStore` (`featurehub/store.h`) gives the provider features before it
@@ -285,8 +348,8 @@ unlock.
 ## Not supported
 
 - OpenFeature tracking: the C++ SDK has none.
-- Redis and Memcache stores, reading features from your own server's snapshot
-  endpoint, and more than one API key, which some other FeatureHub SDKs have.
+- Reading features from your own server's snapshot endpoint, and more than one
+  API key, which some other FeatureHub SDKs have.
 - Windows, which is untested.
 
 `REGEX` conditions follow JavaScript's rules, on PCRE2. A lookbehind of unlimited

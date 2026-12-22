@@ -31,6 +31,16 @@ jobs:
         run: brew install pcre2
       - run: cmake -S . -B build -DFEATUREHUB_SANITIZE=${{ matrix.sanitize }}
       - run: cmake --build build -j 4
+      # The stores' tests are skipped without servers.
+      - if: runner.os == 'Linux'
+        run: |
+          docker run -d -p 6379:6379 redis:7-alpine
+          docker run -d -p 11211:11211 memcached:1.6-alpine
+          for port in 6379 11211; do
+            timeout 30 bash -c "until echo > /dev/tcp/127.0.0.1/$port; do sleep 1; done"
+          done
+          echo "TEST_REDIS=127.0.0.1:6379" >> "$GITHUB_ENV"
+          echo "TEST_MEMCACHE=127.0.0.1:11211" >> "$GITHUB_ENV"
       - run: ctest --test-dir build -j 4 --output-on-failure
 
   todo-server:
