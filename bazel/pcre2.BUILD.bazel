@@ -1,0 +1,57 @@
+load("@rules_cc//cc:defs.bzl", "cc_library")
+
+# PCRE2 for 16-bit characters. The Bazel Central Registry's is for 8-bit ones
+# only. The functions' names differ, so both can be linked.
+genrule(
+    name = "config",
+    srcs = [
+        "src/config.h.generic",
+        "src/pcre2.h.generic",
+        "src/pcre2_chartables.c.dist",
+    ],
+    outs = [
+        "src/config.h",
+        "src/pcre2.h",
+        "src/pcre2_chartables.c",
+    ],
+    cmd = """
+cp $(location src/config.h.generic) $(location src/config.h)
+cp $(location src/pcre2.h.generic) $(location src/pcre2.h)
+cp $(location src/pcre2_chartables.c.dist) $(location src/pcre2_chartables.c)
+""",
+)
+
+cc_library(
+    name = "headers",
+    hdrs = glob(["src/*.h"]) + ["src/config.h"],
+    strip_include_prefix = "src",
+    textual_hdrs = glob(["src/*.c"]),
+)
+
+cc_library(
+    name = "pcre2_16",
+    srcs = glob(
+        ["src/pcre2_*.c"],
+        exclude = [
+            "src/pcre2_dftables.c",
+            "src/pcre2_fuzzsupport.c",
+            "src/pcre2_jit_match.c",
+            "src/pcre2_jit_misc.c",
+            "src/pcre2_jit_test.c",
+            "src/pcre2_printint.c",
+        ],
+    ) + ["src/pcre2_chartables.c"],
+    hdrs = ["src/pcre2.h"],
+    copts = ["-w"],
+    defines = ["PCRE2_STATIC"],
+    implementation_deps = [":headers"],
+    linkstatic = True,
+    local_defines = [
+        "HAVE_CONFIG_H",
+        "PCRE2_CODE_UNIT_WIDTH=16",
+        "SUPPORT_PCRE2_16",
+        "SUPPORT_UNICODE",
+    ],
+    strip_include_prefix = "src",
+    visibility = ["//visibility:public"],
+)

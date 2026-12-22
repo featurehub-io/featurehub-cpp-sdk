@@ -1,0 +1,434 @@
+#include "featurehub/provider.h"
+
+#include <gmock/gmock.h>
+#include <gtest/gtest.h>
+
+#include "test/provider_util.h"
+
+namespace featurehub::testing {
+namespace {
+
+using ::testing::ElementsAre;
+using ::testing::UnorderedElementsAre;
+using nlohmann::json;
+using openfeature::ErrorCode;
+using openfeature::EvaluationContext;
+using openfeature::OpenFeatureAPI;
+using openfeature::Reason;
+using openfeature::Value;
+
+// A source of features the test drives itself.
+struct FakeSource {
+  std::shared_ptr<FeatureRepository> repository;
+  std::atomic<int> context_changes{0};
+  std::atomic<bool> closed{false};
+  std::function<void(FakeSource&)> on_start;
+  std::function<void(FakeSource&)> on_context;
+
+  TransportFactory Factory() {
+    return [this](const TransportTarget& target) {
+      struct Fake : Transport {
+        explicit Fake(FakeSource* s) : source(s) {}
+        void Start() override {
+          if (source->on_start) source->on_start(*source);
+        }
+        void ContextChanged() override {
+          ++source->context_changes;
+          if (source->on_context) source->on_context(*source);
+        }
+        void Close() override { source->closed = true; }
+        FakeSource* source;
+      };
+      repository = target.repository;
+      return std::make_unique<Fake>(this);
+    };
+  }
+};
+
+struct FixedInterceptor : ValueInterceptor {
+  explicit FixedInterceptor(std::map<std::string, json> v, bool locked = true)
+      : values(std::move(v)), override_locked(locked) {}
+  std::optional<json> Intercept(const FeatureState& feature) override {
+    const auto it = values.find(feature.key);
+    return it == values.end() ? std::nullopt : std::optional(it->second);
+  }
+  bool AllowLockOverride() const override { return override_locked; }
+  std::map<std::string, json> values;
+  bool override_locked;
+};
+
+ProviderOptions FakeOptions(FakeSource& source) {
+  ProviderOptions options;
+  options.transport_factory = source.Factory();
+  options.log = [](LogLevel, std::string_view) {};
+  options.wait_for_ready = 300ms;
+  return options;
+}
+
+// Resolves flags through OpenFeature, as an application does.
+class ResolutionTest : public ::testing::Test {
+ protected:
+  void Start(json features,
+             std::vector<std::shared_ptr<ValueInterceptor>> interceptors = {}) {
+    source_.on_start = [features](FakeSource& s) {
+      s.repository->NotifyFeatures(features);
+    };
+    ProviderOptions options = FakeOptions(source_);
+    options.interceptors = std::move(interceptors);
+    OpenFeatureAPI::GetInstance().SetProviderAndWait(Make(options));
+    client_ = OpenFeatureAPI::GetInstance().GetClient();
+    ASSERT_EQ(client_->GetProviderStatus(), openfeature::ProviderStatus::kReady);
+  }
+  ~ResolutionTest() override { OpenFeatureAPI::GetInstance().Shutdown(); }
+
+  FakeSource source_;
+  std::shared_ptr<openfeature::Client> client_;
+};
+
+TEST_F(ResolutionTest, EveryType) {
+  Start(json::array({Feature("1", "on", 1, "BOOLEAN", true),
+         Feature("2", "title", 1, "STRING", "กรณ์นภัส เศรษฐรัตนพงศ์"),
+         Feature("3", "whole", 1, "NUMBER", 3.0),
+         Feature("4", "fraction", 1, "NUMBER", 1.5),
+         Feature("5", "big", 1, "NUMBER", 9007199254740993),
+         Feature("6", "shop", 1, "JSON", R"({"name":"omu&co","cats":["uni",7,null]})"),
+         Feature("7", "list", 1, "JSON", "[1]"),
+         Feature("8", "broken", 1, "JSON", "{not json")}));
+  EXPECT_TRUE(client_->GetBooleanValue("on", false));
+  EXPECT_EQ(client_->GetStringValue("title", ""), "กรณ์นภัส เศรษฐรัตนพงศ์");
+  EXPECT_EQ(client_->GetIntegerValue("whole", 0), 3);
+  EXPECT_EQ(client_->GetIntegerValue("big", 0), 9007199254740993);
+  EXPECT_EQ(client_->GetDoubleValue("whole", 0), 3.0);
+  EXPECT_EQ(client_->GetDoubleValue("fraction", 0), 1.5);
+  EXPECT_EQ(client_->GetObjectValue("shop", Value()),
+            Value(std::map<std::string, Value>{
+                {"name", Value("omu&co")},
+                {"cats", Value(std::vector<Value>{Value("uni"), Value(7), Value()})}}));
+
+  const auto fraction = client_->GetIntegerDetails("fraction", 28);
+  EXPECT_EQ(fraction.GetValue(), 28);
+  EXPECT_EQ(fraction.GetReason(), Reason::kError);
+  EXPECT_EQ(fraction.GetErrorCode(), ErrorCode::kTypeMismatch);
+  EXPECT_EQ(client_->GetObjectDetails("list", Value()).GetErrorCode(),
+            ErrorCode::kTypeMismatch);
+  EXPECT_EQ(client_->GetObjectDetails("broken", Value()).GetErrorCode(),
+            ErrorCode::kParseError);
+  EXPECT_EQ(client_->GetBooleanDetails("title", true).GetErrorCode(),
+            ErrorCode::kTypeMismatch);
+  EXPECT_EQ(client_->GetStringDetails("whole", "").GetErrorCode(),
+            ErrorCode::kTypeMismatch);
+  EXPECT_EQ(client_->GetStringDetails("chago", "").GetErrorCode(),
+            ErrorCode::kFlagNotFound);
+}
+
+TEST_F(ResolutionTest, NoValue) {
+  json by_strategy = Feature("2", "matched", 1, "STRING", "x");
+  by_strategy["strategies"] = {{{"id", "ormkorn"}, {"percentage", 1000000}}};
+  Start(json::array({Feature("1", "none", 1, "STRING", nullptr), by_strategy,
+         Feature("3", "wrong", 1, "STRING", nullptr)}));
+  auto details = client_->GetStringDetails("none", "always wonder");
+  EXPECT_EQ(details.GetValue(), "always wonder");
+  EXPECT_EQ(details.GetReason(), Reason::kDisabled);
+  EXPECT_FALSE(details.GetVariant());
+  EXPECT_FALSE(details.GetErrorCode());
+  details = client_->GetStringDetails("matched", "always wonder", User("orm"));
+  EXPECT_EQ(details.GetValue(), "always wonder");
+  EXPECT_EQ(details.GetReason(), Reason::kDisabled);
+  EXPECT_EQ(details.GetVariant(), "ormkorn");
+  EXPECT_EQ(client_->GetBooleanDetails("wrong", false).GetErrorCode(),
+            ErrorCode::kTypeMismatch);
+}
+
+TEST_F(ResolutionTest, ReasonsAndVariants) {
+  json local = Feature("1", "fruit", 1, "STRING", "plain");
+  local["strategies"] = {
+      {{"id", "chago"},
+       {"value", "mango"},
+       {"attributes",
+        {{{"conditional", "NOT_EQUALS"},
+          {"fieldName", "country"},
+          {"values", {"thailand"}},
+          {"type", "STRING"}}}}},
+      {{"id", "omu-co"}, {"value", "durian"}, {"percentage", 1000000}}};
+  json server = Feature("2", "served", 1, "STRING", "durian");
+  server["v"] = "omu-co";
+  Start({local, server});
+
+  const auto in = [](const char* user, const char* country) {
+    return EvaluationContext::Builder()
+        .WithTargetingKey(user)
+        .WithAttribute("country", country)
+        .Build();
+  };
+  auto details = client_->GetStringDetails("fruit", "", in("lingling", "thailand"));
+  EXPECT_EQ(details.GetValue(), "durian");
+  EXPECT_EQ(details.GetReason(), Reason::kSplit);
+  EXPECT_EQ(details.GetVariant(), "omu-co");
+  details = client_->GetStringDetails("fruit", "", in("orm", "new_zealand"));
+  EXPECT_EQ(details.GetValue(), "mango");
+  EXPECT_EQ(details.GetReason(), Reason::kTargetingMatch);
+  EXPECT_EQ(details.GetVariant(), "chago");
+  details = client_->GetStringDetails("fruit", "");
+  EXPECT_EQ(details.GetValue(), "plain");
+  EXPECT_EQ(details.GetReason(), Reason::kStatic);
+  EXPECT_FALSE(details.GetVariant());
+  details = client_->GetStringDetails("served", "");
+  EXPECT_EQ(details.GetReason(), Reason::kTargetingMatch);
+  EXPECT_EQ(details.GetVariant(), "omu-co");
+}
+
+TEST_F(ResolutionTest, Metadata) {
+  json feature = Feature("1", "kwong", 4, "STRING", "pastry");
+  feature["fp"] = {{"shop", "omu&co"}, {"featureVersion", "99"}};
+  Start({feature});
+  const openfeature::FlagMetadata metadata = {};
+  auto data = client_->GetStringDetails("kwong", "").GetFlagMetadata().data;
+  EXPECT_EQ(data.size(), 3);
+  EXPECT_EQ(std::get<std::string>(data["shop"]), "omu&co");
+  EXPECT_EQ(std::get<int64_t>(data["featureVersion"]), 4);
+  EXPECT_EQ(std::get<std::string>(data["featureType"]), "STRING");
+  // A mismatch still has it; a flag that does not exist has none.
+  EXPECT_EQ(client_->GetBooleanDetails("kwong", false).GetFlagMetadata().data.size(), 3);
+  EXPECT_TRUE(client_->GetStringDetails("abu", "").GetFlagMetadata().data.empty());
+}
+
+TEST_F(ResolutionTest, Interceptors) {
+  json locked = Feature("4", "locked", 1, "STRING", "held");
+  locked["l"] = true;
+  Start(json::array({Feature("1", "on", 1, "BOOLEAN", false),
+         Feature("2", "count", 1, "NUMBER", 1),
+         Feature("3", "shop", 1, "JSON", "{}"), locked,
+         Feature("5", "title", 1, "STRING", "x")}),
+        {std::make_shared<FixedInterceptor>(
+             std::map<std::string, json>{{"locked", "no"}}, false),
+         std::make_shared<FixedInterceptor>(std::map<std::string, json>{
+             {"on", "true"},
+             {"count", "7"},
+             {"shop", {{"a", 1}}},
+             {"title", nullptr},
+             {"unknown", "kwong pastry"}}),
+         std::make_shared<FixedInterceptor>(
+             std::map<std::string, json>{{"count", "8"}})});
+  const auto on = client_->GetBooleanDetails("on", false);
+  EXPECT_TRUE(on.GetValue());
+  EXPECT_EQ(on.GetReason(), Reason::kStatic);
+  EXPECT_EQ(client_->GetIntegerValue("count", 0), 7);
+  EXPECT_TRUE(client_->GetObjectValue("shop", Value()).IsStructure());
+  EXPECT_EQ(client_->GetStringValue("locked", ""), "held");
+  EXPECT_EQ(client_->GetStringDetails("title", "d").GetReason(), Reason::kDisabled);
+  EXPECT_EQ(client_->GetStringDetails("unknown", "always wonder").GetErrorCode(),
+            ErrorCode::kFlagNotFound);
+}
+
+TEST_F(ResolutionTest, AnInterceptorThatThrows) {
+  struct Throws : ValueInterceptor {
+    std::optional<json> Intercept(const FeatureState&) override {
+      throw std::runtime_error("keep silent");
+    }
+  };
+  Start(json::array({Feature("1", "on", 1, "BOOLEAN", true)}), {std::make_shared<Throws>()});
+  const auto details = client_->GetBooleanDetails("on", false);
+  EXPECT_FALSE(details.GetValue());
+  EXPECT_EQ(details.GetErrorCode(), ErrorCode::kGeneral);
+}
+
+TEST_F(ResolutionTest, AnInvalidContext) {
+  Start(json::array({Feature("1", "on", 1, "BOOLEAN", true)}));
+  const auto details = client_->GetBooleanDetails(
+      "on", false,
+      EvaluationContext::Builder()
+          .WithAttribute("shop", Value(std::map<std::string, Value>{}))
+          .Build());
+  EXPECT_EQ(details.GetErrorCode(), ErrorCode::kInvalidContext);
+}
+
+TEST(Provider, LateFeatures) {
+  FakeSource source;
+  const auto provider = Make(FakeOptions(source));
+  EventLog log(*provider);
+  EXPECT_EQ((*provider->GetStringEvaluation("f", "d", User("x")))->GetErrorCode(),
+            ErrorCode::kProviderNotReady);
+  auto& api = OpenFeatureAPI::GetInstance();
+  api.SetProviderAndWait(provider);
+  EXPECT_THAT(log.events(), ElementsAre("ERROR GENERAL"));
+  EXPECT_FALSE(provider->IsReady());
+  const auto client = api.GetClient();
+  EXPECT_EQ(client->GetStringDetails("kwong", "d").GetErrorCode(),
+            ErrorCode::kProviderNotReady);
+  // OpenFeature still asks the provider, though it keeps the ERROR status.
+  source.repository->NotifyFeatures(json::array({Feature("1", "kwong", 1, "STRING", "pastry")}));
+  EXPECT_THAT(log.events(), ElementsAre("ERROR GENERAL", "READY"));
+  EXPECT_TRUE(provider->IsReady());
+  EXPECT_EQ(client->GetStringValue("kwong", "d"), "pastry");
+  api.Shutdown();
+  EXPECT_TRUE(source.closed);
+  EXPECT_FALSE(provider->IsReady());
+}
+
+TEST(Provider, CanBeRegisteredAgain) {
+  FakeSource source;
+  source.on_start = [](FakeSource& s) {
+    s.repository->NotifyFeatures(json::array({Feature("1", "kwong", 1, "STRING", "pastry")}));
+  };
+  const auto provider = Make(FakeOptions(source));
+  for (int i = 0; i < 3; ++i) {
+    ASSERT_TRUE(provider->Init(User("ling")).ok());
+    EXPECT_EQ(Read(*provider, "kwong", User("ling")), "pastry");
+    ASSERT_TRUE(provider->Shutdown().ok());
+    ASSERT_TRUE(provider->Shutdown().ok());
+    EXPECT_EQ(Read(*provider, "kwong", User("ling")), "always wonder");
+  }
+}
+
+TEST(Provider, TwoDomainsShareOneConnection) {
+  std::atomic<int> starts{0};
+  FakeSource source;
+  source.on_start = [&starts](FakeSource& s) {
+    ++starts;
+    s.repository->NotifyFeatures(json::array({Feature("1", "kwong", 1, "STRING", "pastry")}));
+  };
+  const auto provider = Make(FakeOptions(source));
+  std::vector<std::thread> threads;
+  for (int i = 0; i < 4; ++i) {
+    threads.emplace_back(
+        [&provider] { EXPECT_TRUE(provider->Init(User("ling")).ok()); });
+  }
+  for (std::thread& thread : threads) thread.join();
+  EXPECT_EQ(starts, 1);
+}
+
+TEST(Provider, ShuttingDownWhileWaiting) {
+  FakeSource source;
+  ProviderOptions options = FakeOptions(source);
+  options.wait_for_ready = 30s;
+  options.send_context = true;
+  source.on_start = [](FakeSource& s) {
+    s.repository->NotifyFeatures(json::array({Feature("1", "kwong", 1, "STRING", "pastry")}));
+  };
+  const auto provider = Make(options);
+  ASSERT_TRUE(provider->Init(User("ling")).ok());
+  std::thread reader([&provider] {
+    EXPECT_EQ(Read(*provider, "kwong", User("orm")), "always wonder");
+  });
+  ASSERT_TRUE(Eventually([&] { return source.context_changes == 1; }));
+  const auto start = std::chrono::steady_clock::now();
+  ASSERT_TRUE(provider->Shutdown().ok());
+  reader.join();
+  EXPECT_LT(std::chrono::steady_clock::now() - start, 5s);
+}
+
+TEST(Provider, ShuttingDownFromAListener) {
+  TestServer server([](const Request&, int n, TestServer::Reply& r) {
+    r.Send(200, Body(json::array({Feature("1", "kwong", n, "NUMBER", n)})));
+  });
+  auto provider = Make(PollingOptions(server, 20ms));
+  std::atomic<bool> done{false};
+  provider->AddEventListener([&](const ProviderEvent& event) {
+    if (event.type == ProviderEventType::kConfigurationChanged && !done) {
+      EXPECT_TRUE(provider->Shutdown().ok());
+      done = true;
+    }
+  });
+  ASSERT_TRUE(provider->Init(User("ling")).ok());
+  EXPECT_TRUE(Eventually([&] { return done.load(); }));
+}
+
+TEST(Provider, CustomTransport) {
+  FakeSource source;
+  const auto notify = [](FakeSource& s) {
+    const SourceContext context = s.repository->CurrentContext();
+    s.repository->NotifyFeatures(json::array({Feature("1", "who", 1, "STRING", context.header)}),
+                                 FeatureSource::kFeatureHub, context.generation);
+  };
+  source.on_start = source.on_context = notify;
+  ProviderOptions options = FakeOptions(source);
+  options.send_context = true;
+  const auto provider = Make(options);
+  EventLog log(*provider);
+  ASSERT_TRUE(provider->Init(User("ling")).ok());
+  EXPECT_EQ(Read(*provider, "who", User("ling")), "userkey=ling");
+  EXPECT_EQ(Read(*provider, "who", User("orm")), "userkey=orm");
+  source.repository->NotifyFeature(Feature("1", "who", 2, "STRING", "pushed"));
+  EXPECT_EQ(Read(*provider, "who", User("orm")), "pushed");
+  source.repository->NotifyBye();
+  EXPECT_EQ(Read(*provider, "who", User("orm")), "pushed");
+  EXPECT_THAT(log.events(), ElementsAre("READY", "CHANGED who"));
+}
+
+TEST(Provider, StoresComeBeforeTheConnection) {
+  struct Store : FeatureStore {
+    absl::Status Attach(FeatureRepository& repository) override {
+      repository.NotifyFeatures(json::array({Feature("s", "kwong", 0, "STRING", "stored"),
+                                 Feature("t", "only-stored", 0, "STRING", "x")}),
+                                FeatureSource::kStore);
+      return absl::OkStatus();
+    }
+  };
+  struct Broken : FeatureStore {
+    absl::Status Attach(FeatureRepository&) override {
+      throw std::runtime_error("juad");
+    }
+  };
+  TestServer server([](const Request&, int, TestServer::Reply& r) {
+    r.Wait(200ms);
+    r.Send(200, Body(json::array({Feature("1", "kwong", 0, "STRING", "pastry")})));
+  });
+  ProviderOptions options =
+      PollingOptions(server, 60s, kClientKey, ConnectMode::kPassivePolling);
+  options.stores = {std::make_shared<Broken>(), std::make_shared<Store>()};
+  const auto provider = Make(options);
+  EventLog log(*provider);
+  ASSERT_TRUE(provider->Init(User("ling")).ok());
+  EXPECT_EQ(Read(*provider, "kwong", User("ling")), "stored");
+  ASSERT_TRUE(Eventually(
+      [&] { return Read(*provider, "kwong", User("ling")) == "pastry"; }));
+  EXPECT_EQ(Read(*provider, "only-stored", User("ling")), "always wonder");
+  EXPECT_THAT(log.events(), ElementsAre("READY", "CHANGED kwong only-stored"));
+}
+
+TEST(Provider, AskingAgainWhenOnlyAStoreHasAnswered) {
+  struct Store : FeatureStore {
+    absl::Status Attach(FeatureRepository& repository) override {
+      repository.NotifyFeatures(
+          json::array({Feature("1", "kwong", 0, "STRING", "stored")}),
+          FeatureSource::kStore);
+      return absl::OkStatus();
+    }
+  };
+  TestServer server([](const Request&, int n, TestServer::Reply& r) {
+    n == 1 ? r.Send(500)
+           : r.Send(200, Body(json::array(
+                             {Feature("1", "kwong", 1, "STRING", "pastry")})));
+  });
+  ProviderOptions options = PollingOptions(server, 0ms, kServerKey);
+  options.stores = {std::make_shared<Store>()};
+  const auto provider = Make(options);
+  ASSERT_TRUE(provider->Init(User("ling")).ok());
+  ASSERT_TRUE(Eventually([&] { return server.request_count() == 1; }));
+  std::this_thread::sleep_for(100ms);
+  EXPECT_EQ(Read(*provider, "kwong", User("ling")), "stored");
+  EXPECT_TRUE(provider->SetContext(User("ling")).ok());
+  EXPECT_TRUE(Eventually(
+      [&] { return Read(*provider, "kwong", User("ling")) == "pastry"; }));
+  EXPECT_EQ(server.request_count(), 2);
+}
+
+TEST(Provider, ConnectionEventListeners) {
+  FakeSource source;
+  source.on_start = [](FakeSource& s) {
+    s.repository->NotifyFeatures(json::array());
+    s.repository->MarkEnvironmentStale();
+  };
+  const auto provider = Make(FakeOptions(source));
+  std::vector<ConnectionEvent> early, late;
+  provider->AddConnectionEventListener([&](auto e) { early.push_back(e); });
+  EventLog log(*provider);
+  ASSERT_TRUE(provider->Init(User("ling")).ok());
+  provider->AddConnectionEventListener([&](auto e) { late.push_back(e); });
+  EXPECT_THAT(early, ElementsAre(ConnectionEvent::kEnvironmentStale));
+  EXPECT_THAT(late, ElementsAre(ConnectionEvent::kEnvironmentStale));
+  EXPECT_THAT(log.events(), ElementsAre("READY", "STALE"));
+}
+
+}  // namespace
+}  // namespace featurehub::testing

@@ -1,0 +1,4 @@
+common --enable_platform_specific_config
+build --cxxopt=-std=c++17 --host_cxxopt=-std=c++17
+build:macos --macos_minimum_os=13.3
+test --test_output=errors

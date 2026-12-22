@@ -1,0 +1,27 @@
+module(name = "featurehub_openfeature", version = "0.1.0")
+
+bazel_dep(name = "rules_cc", version = "0.2.25")
+bazel_dep(name = "abseil-cpp", version = "20250814.2")
+bazel_dep(name = "curl", version = "8.23.0")
+bazel_dep(name = "nlohmann_json", version = "3.12.0.bcr.3")
+bazel_dep(name = "yaml-cpp", version = "0.9.0.bcr.1")
+bazel_dep(name = "googletest", version = "1.17.0.bcr.2", dev_dependency = True)
+
+# Not in the Bazel Central Registry. Overrides only count in the root module,
+# so a project that uses this one needs the same lines.
+bazel_dep(name = "openfeature_cpp_sdk", version = "0.1.5")
+git_override(
+    module_name = "openfeature_cpp_sdk",
+    commit = "bccb1b10bd2e12e2bb070574e48a67b956928c95",
+    remote = "https://github.com/open-feature/cpp-sdk.git",
+)
+
+http_archive = use_repo_rule("@bazel_tools//tools/build_defs/repo:http.bzl", "http_archive")
+
+http_archive(
+    name = "featurehub_pcre2",
+    build_file = "//bazel:pcre2.BUILD.bazel",
+    integrity = "sha256-f6sYTRfY8k9S3rTrN4KvdIRUGRPLx1KVxdKSsc+eGh0=",
+    strip_prefix = "pcre2-10.50",
+    url = "https://github.com/PCRE2Project/pcre2/releases/download/pcre2-10.50/pcre2-10.50.tar.bz2",
+)

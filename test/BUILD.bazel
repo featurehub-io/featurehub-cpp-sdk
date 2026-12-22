@@ -1,0 +1,23 @@
+load("@rules_cc//cc:defs.bzl", "cc_test")
+
+cc_test(
+    name = "featurehub_test",
+    size = "medium",
+    srcs = glob([
+        "*.cc",
+        "*.h",
+    ]),
+    data = glob(["fixtures/*"]),
+    local_defines = ['FEATUREHUB_FIXTURES=\\"test/fixtures\\"'],
+    shard_count = 8,
+    deps = [
+        "//:internal_headers",
+        "//:local_yaml",
+        "//:openfeature",
+        "@abseil-cpp//absl/strings",
+        "@abseil-cpp//absl/time",
+        "@googletest//:gtest_main",
+        "@nlohmann_json//:json",
+        "@openfeature_cpp_sdk//openfeature:openfeature_api",
+    ],
+)

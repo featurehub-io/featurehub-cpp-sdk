@@ -1,0 +1,56 @@
+load("@rules_cc//cc:defs.bzl", "cc_library")
+
+package(default_visibility = ["//visibility:public"])
+
+cc_library(
+    name = "openfeature",
+    srcs = glob(
+        ["src/*.cc"],
+        exclude = ["src/local_yaml.cc"],
+    ),
+    hdrs = glob(
+        ["include/featurehub/*.h"],
+        exclude = ["include/featurehub/local_yaml.h"],
+    ),
+    implementation_deps = [
+        ":internal_headers",
+        "@abseil-cpp//absl/strings",
+        "@abseil-cpp//absl/strings:str_format",
+        "@abseil-cpp//absl/time",
+        "@curl",
+        "@featurehub_pcre2//:pcre2_16",
+    ],
+    strip_include_prefix = "include",
+    deps = [
+        "@abseil-cpp//absl/status",
+        "@abseil-cpp//absl/status:statusor",
+        "@nlohmann_json//:json",
+        "@openfeature_cpp_sdk//openfeature:error_code",
+        "@openfeature_cpp_sdk//openfeature:evaluation_context",
+        "@openfeature_cpp_sdk//openfeature:metadata",
+        "@openfeature_cpp_sdk//openfeature:openfeature_api",
+        "@openfeature_cpp_sdk//openfeature:provider",
+        "@openfeature_cpp_sdk//openfeature:resolution_details",
+        "@openfeature_cpp_sdk//openfeature:value",
+    ],
+)
+
+cc_library(
+    name = "local_yaml",
+    srcs = ["src/local_yaml.cc"],
+    hdrs = ["include/featurehub/local_yaml.h"],
+    implementation_deps = [
+        ":internal_headers",
+        "@abseil-cpp//absl/strings",
+        "@yaml-cpp",
+    ],
+    strip_include_prefix = "include",
+    deps = [":openfeature"],
+)
+
+# Not for applications: these can change at any time.
+cc_library(
+    name = "internal_headers",
+    hdrs = glob(["src/*.h"]),
+    visibility = ["//test:__pkg__"],
+)

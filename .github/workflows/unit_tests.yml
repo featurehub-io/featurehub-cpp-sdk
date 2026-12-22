@@ -1,0 +1,43 @@
+name: unit-tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  cmake:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {os: ubuntu-latest, sanitize: ""}
+          - {os: ubuntu-latest, sanitize: "address,undefined"}
+          - {os: ubuntu-latest, sanitize: "thread"}
+          - {os: macos-latest, sanitize: ""}
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v5
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libcurl4-openssl-dev libpcre2-dev
+      - if: runner.os == 'macOS'
+        run: brew install pcre2
+      - run: cmake -S . -B build -DFEATUREHUB_SANITIZE=${{ matrix.sanitize }}
+      - run: cmake --build build -j 4
+      - run: ctest --test-dir build -j 4 --output-on-failure
+
+  todo-server:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - run: docker build -t todo-server .
+
+  bazel:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - run: bazelisk test //...

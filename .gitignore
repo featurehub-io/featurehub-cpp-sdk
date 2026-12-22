@@ -1,0 +1,10 @@
+build/
+build-*/
+cmake-build-*/
+bazel-*
+MODULE.bazel.lock
+.idea/
+.vscode/
+.cache/
+compile_commands.json
+.DS_Store

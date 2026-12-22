@@ -1,0 +1,738 @@
+#include "featurehub/provider.h"
+
+#include <cmath>
+#include <mutex>
+#include <type_traits>
+#include <utility>
+
+#include "absl/status/status.h"
+#include "absl/strings/numbers.h"
+#include "absl/strings/str_cat.h"
+#include "src/config.h"
+#include "src/context.h"
+#include "src/dispatcher.h"
+#include "src/js.h"
+#include "src/polling_transport.h"
+#include "src/repository_impl.h"
+#include "src/streaming_transport.h"
+
+namespace featurehub {
+namespace {
+
+using Clock = std::chrono::steady_clock;
+using internal::Attributes;
+using nlohmann::json;
+using openfeature::ErrorCode;
+using openfeature::FlagMetadata;
+using openfeature::Reason;
+using openfeature::ResolutionDetails;
+using openfeature::Value;
+
+// The value converted to the kind asked for, or why it cannot be.
+template <typename T>
+struct Converted {
+  std::optional<T> value;
+  ErrorCode error = ErrorCode::kTypeMismatch;
+};
+
+Value ToOpenFeatureValue(const json& value) {
+  switch (value.type()) {
+    case json::value_t::object: {
+      std::map<std::string, Value> structure;
+      for (const auto& [name, member] : value.items()) {
+        structure.emplace(name, ToOpenFeatureValue(member));
+      }
+      return Value(structure);
+    }
+    case json::value_t::array: {
+      std::vector<Value> list;
+      for (const json& element : value) {
+        list.push_back(ToOpenFeatureValue(element));
+      }
+      return Value(list);
+    }
+    case json::value_t::string:
+      return Value(value.get<std::string>());
+    case json::value_t::boolean:
+      return Value(value.get<bool>());
+    case json::value_t::number_integer:
+      return Value(value.get<int64_t>());
+    case json::value_t::number_unsigned:
+      if (value.get<uint64_t>() <= static_cast<uint64_t>(INT64_MAX)) {
+        return Value(value.get<int64_t>());
+      }
+      return Value(value.get<double>());
+    case json::value_t::number_float:
+      return Value(value.get<double>());
+    default:
+      return Value();
+  }
+}
+
+// Interceptors can give a string for a feature of any type.
+Converted<bool> Convert(const json& value, bool /*kind*/) {
+  if (value.is_boolean()) return {value.get<bool>()};
+  if (value == "true") return {true};
+  if (value == "false") return {false};
+  return {};
+}
+
+Converted<std::string> Convert(const json& value, const std::string& /*kind*/) {
+  if (value.is_structured()) return {};
+  return {internal::JsToString(value)};
+}
+
+Converted<double> Convert(const json& value, double /*kind*/) {
+  if (value.is_number()) return {value.get<double>()};
+  double number = 0;
+  if (value.is_string() &&
+      absl::SimpleAtod(value.get_ref<const std::string&>(), &number) &&
+      std::isfinite(number)) {
+    return {number};
+  }
+  return {};
+}
+
+Converted<int64_t> Convert(const json& value, int64_t /*kind*/) {
+  // As integers where possible: a double does not hold all of them exactly.
+  if (value.is_number_unsigned()) {
+    if (value.get<uint64_t>() > static_cast<uint64_t>(INT64_MAX)) return {};
+    return {value.get<int64_t>()};
+  }
+  if (value.is_number_integer()) return {value.get<int64_t>()};
+  int64_t integer = 0;
+  if (value.is_string() &&
+      absl::SimpleAtoi(value.get_ref<const std::string&>(), &integer)) {
+    return {integer};
+  }
+  const Converted<double> number = Convert(value, double{});
+  if (!number.value || std::trunc(*number.value) != *number.value ||
+      *number.value < -9223372036854775808.0 ||
+      *number.value >= 9223372036854775808.0) {
+    return {};
+  }
+  return {static_cast<int64_t>(*number.value)};
+}
+
+Converted<Value> Convert(const json& value, const Value& /*kind*/) {
+  if (value.is_string()) {
+    const auto parsed = internal::ParseJson(value.get_ref<const std::string&>());
+    if (!parsed) return {std::nullopt, ErrorCode::kParseError};
+    if (!parsed->is_object()) return {};
+    return {ToOpenFeatureValue(*parsed)};
+  }
+  if (!value.is_object()) return {};
+  return {ToOpenFeatureValue(value)};
+}
+
+template <typename T>
+constexpr FeatureType TypeOf() {
+  if constexpr (std::is_same_v<T, bool>) return FeatureType::kBoolean;
+  if constexpr (std::is_same_v<T, std::string>) return FeatureType::kString;
+  if constexpr (std::is_same_v<T, Value>) return FeatureType::kJson;
+  return FeatureType::kNumber;
+}
+
+template <typename T>
+std::unique_ptr<ResolutionDetails<T>> ErrorDetails(
+    T default_value, ErrorCode code, std::string message,
+    const FlagMetadata& metadata = {}) {
+  return std::make_unique<ResolutionDetails<T>>(
+      std::move(default_value), Reason::kError, std::nullopt, metadata, code,
+      std::move(message));
+}
+
+FlagMetadata MetadataOf(const FeatureState& feature) {
+  FlagMetadata metadata;
+  for (const auto& [name, value] : feature.properties) {
+    metadata.data[name] = value;
+  }
+  if (feature.version >= 0) metadata.data["featureVersion"] = feature.version;
+  metadata.data["featureType"] = std::string(ToString(feature.type));
+  return metadata;
+}
+
+// OpenFeature's rules, in order: see openfeature-resolution.yaml.
+template <typename T>
+std::unique_ptr<ResolutionDetails<T>> ResolveFromEvaluation(
+    std::string_view flag, T default_value, const Evaluation& evaluation) {
+  if (evaluation.feature == nullptr) {
+    return ErrorDetails(std::move(default_value), ErrorCode::kFlagNotFound,
+                        absl::StrCat("there is no feature \"", flag, "\""));
+  }
+  const FeatureState& feature = *evaluation.feature;
+  const FlagMetadata metadata = MetadataOf(feature);
+  if (feature.type != TypeOf<T>()) {
+    return ErrorDetails(std::move(default_value), ErrorCode::kTypeMismatch,
+                        absl::StrCat("the feature \"", flag, "\" is a ",
+                                     ToString(feature.type)),
+                        metadata);
+  }
+  if (evaluation.value.is_null()) {
+    return std::make_unique<ResolutionDetails<T>>(
+        std::move(default_value), Reason::kDisabled, evaluation.strategy_id,
+        metadata);
+  }
+  Converted<T> converted = Convert(evaluation.value, default_value);
+  if (!converted.value) {
+    return ErrorDetails(
+        std::move(default_value), converted.error,
+        absl::StrCat("the value of \"", flag, "\" ",
+                     converted.error == ErrorCode::kParseError
+                         ? "is not valid JSON"
+                         : "is not of the type asked for"),
+        metadata);
+  }
+  const Reason reason = !evaluation.strategy_id ? Reason::kStatic
+                        : evaluation.split      ? Reason::kSplit
+                                                : Reason::kTargetingMatch;
+  return std::make_unique<ResolutionDetails<T>>(
+      *std::move(converted.value), reason, evaluation.strategy_id, metadata);
+}
+
+}  // namespace
+
+// Everything but the interface, so that callbacks can hold on to it weakly.
+class FeatureHubProvider::Core : public std::enable_shared_from_this<Core> {
+ public:
+  explicit Core(internal::Config config) : config_(std::move(config)) {}
+
+  absl::Status Init(const openfeature::EvaluationContext& ctx);
+  void Shutdown();
+
+  template <typename T>
+  std::unique_ptr<ResolutionDetails<T>> Resolve(
+      std::string_view flag, T default_value,
+      const openfeature::EvaluationContext& ctx);
+
+  absl::Status SetContext(const openfeature::EvaluationContext& ctx);
+
+  std::shared_ptr<FeatureRepository> repository() const {
+    const std::lock_guard<std::mutex> lock(mutex_);
+    return session_ == nullptr ? nullptr : session_->repository;
+  }
+
+  int AddEventListener(EventListener listener) {
+    const std::lock_guard<std::mutex> lock(mutex_);
+    event_listeners_[next_listener_] = std::move(listener);
+    return next_listener_++;
+  }
+  void RemoveEventListener(int id) {
+    const std::lock_guard<std::mutex> lock(mutex_);
+    event_listeners_.erase(id);
+  }
+
+  int AddConnectionEventListener(
+      FeatureRepository::ConnectionEventListener listener);
+  void RemoveConnectionEventListener(int id) {
+    const std::lock_guard<std::mutex> lock(mutex_);
+    connection_listeners_.erase(id);
+  }
+
+ private:
+  // From one Init to its Shutdown. A provider can be registered again.
+  struct Session {
+    std::shared_ptr<FeatureRepository> repository;
+    std::unique_ptr<Transport> transport;
+    std::vector<std::shared_ptr<FeatureStore>> stores;
+    // Held by a resolution with a source that is sent the context: there is
+    // one context at a time.
+    std::timed_mutex context_mutex;
+
+    enum class Phase { kInitialising, kTimedOut, kReady, kFatal, kClosed };
+    // Guarded by the Core's mutex.
+    Phase phase = Phase::kInitialising;
+    bool reported_stale = false;
+  };
+
+  std::shared_ptr<Session> session() const {
+    const std::lock_guard<std::mutex> lock(mutex_);
+    return session_;
+  }
+
+  // Makes the session, and starts it. Null if there already is one.
+  std::shared_ptr<Session> StartSession(const Attributes& context);
+  void Listen(const std::shared_ptr<Session>& session);
+  absl::Status FinishInit(const std::shared_ptr<Session>& session);
+  void OnReadiness(const std::shared_ptr<Session>& session, Readiness readiness);
+  void OnConnectionEvent(const std::shared_ptr<Session>& session,
+                         ConnectionEvent event);
+  static void CloseSession(Session& session);
+
+  // Called with the lock held; Drain is called once it is released.
+  void PostEvent(ProviderEvent event) {
+    for (const auto& [id, listener] : event_listeners_) {
+      dispatcher_.Post([listener = listener, event] { listener(event); });
+    }
+  }
+  void PostReady(Session& session) {
+    session.phase = Session::Phase::kReady;
+    PostEvent({ProviderEventType::kReady, {}, std::nullopt, ""});
+    if (session.repository->impl().stopped()) PostStale(session);
+  }
+  void PostStale(Session& session) {
+    if (session.reported_stale) return;
+    session.reported_stale = true;
+    const std::string failure = session.repository->failure_message();
+    PostEvent({ProviderEventType::kStale,
+               {},
+               std::nullopt,
+               failure.empty() ? "the environment is stale" : failure});
+  }
+  void PostFatal(Session& session) {
+    session.phase = Session::Phase::kFatal;
+    PostEvent({ProviderEventType::kError,
+               {},
+               ErrorCode::kProviderFatal,
+               session.repository->failure_message()});
+  }
+  void Drain() {
+    dispatcher_.Drain([this] {
+      config_.options.log(LogLevel::kError,
+                          "an event listener threw an exception");
+    });
+  }
+
+  // Makes `context` the source's, and waits for its features. False if they
+  // are not held by the deadline, or cannot be.
+  static bool HoldContext(Session& session, const Attributes& context,
+                          Clock::time_point deadline, bool ask_again);
+
+  const internal::Config config_;
+
+  mutable std::mutex mutex_;
+  std::shared_ptr<Session> session_;
+  int next_listener_ = 1;
+  internal::Listeners<EventListener> event_listeners_;
+  internal::Listeners<FeatureRepository::ConnectionEventListener>
+      connection_listeners_;
+  internal::Dispatcher dispatcher_;
+};
+
+std::shared_ptr<FeatureHubProvider::Core::Session>
+FeatureHubProvider::Core::StartSession(const Attributes& context) {
+  auto session = std::make_shared<Session>();
+  session->repository = std::make_shared<FeatureRepository>();
+  session->stores = config_.options.stores;
+  FeatureRepository& repository = *session->repository;
+  repository.impl().SetLog(config_.options.log);
+  if (!config_.client_evaluated) repository.impl().ChangeContext(context);
+  {
+    const std::lock_guard<std::mutex> lock(mutex_);
+    if (session_ != nullptr) return nullptr;
+    session_ = session;
+  }
+  Listen(session);
+
+  // Stored features are available before the connection starts.
+  for (const auto& store : session->stores) {
+    if (store == nullptr) continue;
+    absl::Status status = absl::UnknownError("an exception was thrown");
+    try {
+      status = store->Attach(repository);
+    } catch (...) {  // logged below
+    }
+    if (!status.ok()) {
+      config_.options.log(LogLevel::kError,
+                          absl::StrCat("carrying on without a feature store: ",
+                                       status.message()));
+    }
+  }
+  if (!config_.has_source) return session;
+
+  TransportTarget target = config_.target;
+  target.repository = session->repository;
+  std::unique_ptr<Transport> transport;
+  try {
+    if (config_.options.transport_factory) {
+      transport = config_.options.transport_factory(target);
+    } else if (target.mode == ConnectMode::kStreaming) {
+      transport =
+          std::make_unique<internal::StreamingTransport>(std::move(target));
+    } else {
+      transport =
+          std::make_unique<internal::PollingTransport>(std::move(target));
+    }
+    if (transport != nullptr) transport->Start();
+  } catch (const std::exception& e) {
+    repository.NotifyFailure(
+        absl::StrCat("the transport did not start: ", e.what()));
+  }
+  bool closed = false;
+  {
+    const std::lock_guard<std::mutex> lock(mutex_);
+    closed = session->phase == Session::Phase::kClosed;
+    if (!closed) session->transport = std::move(transport);
+  }
+  if (closed && transport != nullptr) transport->Close();
+  return session;
+}
+
+void FeatureHubProvider::Core::Listen(const std::shared_ptr<Session>& session) {
+  // Weakly, as the session holds the repository.
+  const std::weak_ptr<Core> weak_core = weak_from_this();
+  const std::weak_ptr<Session> weak_session = session;
+  const auto with = [weak_core, weak_session](auto call) {
+    const auto core = weak_core.lock();
+    const auto session = weak_session.lock();
+    if (core != nullptr && session != nullptr) call(*core, session);
+  };
+  FeatureRepository& repository = *session->repository;
+  repository.AddReadinessListener([with](Readiness readiness) {
+    with([readiness](Core& core, const std::shared_ptr<Session>& session) {
+      core.OnReadiness(session, readiness);
+    });
+  });
+  repository.AddConnectionEventListener([with](ConnectionEvent event) {
+    with([event](Core& core, const std::shared_ptr<Session>& session) {
+      core.OnConnectionEvent(session, event);
+    });
+  });
+  repository.AddFeaturesChangedListener(
+      [with](const std::vector<std::string>& keys) {
+        with([&keys](Core& core, const std::shared_ptr<Session>& session) {
+          {
+            const std::lock_guard<std::mutex> lock(core.mutex_);
+            if (session->phase != Session::Phase::kReady) return;
+            core.PostEvent({ProviderEventType::kConfigurationChanged, keys,
+                            std::nullopt, ""});
+          }
+          core.Drain();
+        });
+      });
+}
+
+absl::Status FeatureHubProvider::Core::Init(
+    const openfeature::EvaluationContext& ctx) {
+  // The time it takes to start is part of the wait.
+  const Clock::time_point deadline =
+      Clock::now() + config_.options.wait_for_ready;
+  Attributes context;
+  if (!config_.client_evaluated) {
+    absl::StatusOr<Attributes> mapped = internal::MapEvaluationContext(ctx);
+    if (!mapped.ok()) return mapped.status();
+    context = *std::move(mapped);
+  }
+  // A provider registered for a second domain is already running.
+  std::shared_ptr<Session> current = session();
+  if (current == nullptr) current = StartSession(context);
+  if (current == nullptr) current = session();
+  if (current == nullptr) return absl::CancelledError("shut down");
+  current->repository->impl().WaitForFeatures(deadline);
+  return FinishInit(current);
+}
+
+absl::Status FeatureHubProvider::Core::FinishInit(
+    const std::shared_ptr<Session>& session) {
+  absl::Status status = absl::OkStatus();
+  {
+    const std::lock_guard<std::mutex> lock(mutex_);
+    using Phase = Session::Phase;
+    const FeatureRepository& repository = *session->repository;
+    const Readiness readiness = repository.readiness();
+    const bool usable =
+        readiness == Readiness::kReady ||
+        (readiness == Readiness::kStale && session->repository->impl().stopped());
+    if (session->phase == Phase::kClosed) {
+      status = absl::CancelledError("the provider was shut down");
+    } else if (usable) {
+      if (session->phase != Phase::kReady) PostReady(*session);
+    } else if (readiness == Readiness::kFailed) {
+      status = absl::PermissionDeniedError(
+          absl::StrCat("PROVIDER_FATAL: ", repository.failure_message()));
+      if (session->phase != Phase::kFatal) PostFatal(*session);
+    } else {
+      const std::string message =
+          absl::StrCat("FeatureHub did not become ready within ",
+                       config_.options.wait_for_ready.count(), "ms");
+      status = absl::DeadlineExceededError(message);
+      if (session->phase == Phase::kInitialising) {
+        session->phase = Phase::kTimedOut;
+        PostEvent(
+            {ProviderEventType::kError, {}, ErrorCode::kGeneral, message});
+      }
+    }
+  }
+  Drain();
+  return status;
+}
+
+void FeatureHubProvider::Core::OnReadiness(
+    const std::shared_ptr<Session>& session, Readiness readiness) {
+  {
+    const std::lock_guard<std::mutex> lock(mutex_);
+    // Init reports how it went itself; this is for what comes after it gave up.
+    if (session->phase != Session::Phase::kTimedOut) return;
+    if (readiness == Readiness::kReady) PostReady(*session);
+    if (readiness == Readiness::kFailed) PostFatal(*session);
+  }
+  Drain();
+}
+
+void FeatureHubProvider::Core::OnConnectionEvent(
+    const std::shared_ptr<Session>& session, ConnectionEvent event) {
+  {
+    const std::lock_guard<std::mutex> lock(mutex_);
+    if (session->phase == Session::Phase::kClosed) return;
+    for (const auto& [id, listener] : connection_listeners_) {
+      dispatcher_.Post([listener = listener, event] { listener(event); });
+    }
+    // Before the provider is ready, PostReady does this.
+    if (session->phase == Session::Phase::kReady) PostStale(*session);
+  }
+  Drain();
+}
+
+int FeatureHubProvider::Core::AddConnectionEventListener(
+    FeatureRepository::ConnectionEventListener listener) {
+  int id = 0;
+  {
+    const std::lock_guard<std::mutex> lock(mutex_);
+    id = next_listener_++;
+    if (session_ != nullptr) {
+      const FeatureRepository& repository = *session_->repository;
+      if (repository.connection_failed()) {
+        dispatcher_.Post(
+            [listener] { listener(ConnectionEvent::kConnectionFailed); });
+      }
+      if (repository.environment_stale()) {
+        dispatcher_.Post(
+            [listener] { listener(ConnectionEvent::kEnvironmentStale); });
+      }
+    }
+    connection_listeners_[id] = std::move(listener);
+  }
+  Drain();
+  return id;
+}
+
+void FeatureHubProvider::Core::Shutdown() {
+  std::shared_ptr<Session> closing;
+  {
+    const std::lock_guard<std::mutex> lock(mutex_);
+    closing = std::move(session_);
+    session_ = nullptr;
+    if (closing == nullptr) return;
+    closing->phase = Session::Phase::kClosed;
+  }
+  CloseSession(*closing);
+}
+
+void FeatureHubProvider::Core::CloseSession(Session& session) {
+  session.repository->impl().Close();
+  if (session.transport != nullptr) session.transport->Close();
+  for (const auto& store : session.stores) {
+    if (store != nullptr) store->Close();
+  }
+}
+
+bool FeatureHubProvider::Core::HoldContext(Session& session,
+                                           const Attributes& context,
+                                           Clock::time_point deadline,
+                                           bool ask_again) {
+  FeatureRepository::Impl& repository = session.repository->impl();
+  const bool changed = repository.ChangeContext(context);
+  if (repository.HoldsCurrentContext()) {
+    // They may be a store's, and the source's request have failed.
+    if (ask_again && !repository.stopped() && session.transport != nullptr) {
+      session.transport->ContextChanged();
+    }
+    return true;
+  }
+  if (repository.stopped()) return false;
+  if (session.transport != nullptr) {
+    if (changed || ask_again) {
+      session.transport->ContextChanged();
+    } else {
+      // When polling passively, resolutions are what retries a failure.
+      session.transport->RefreshIfStale(std::chrono::milliseconds(0));
+    }
+  }
+  return repository.WaitForFeatures(deadline);
+}
+
+absl::Status FeatureHubProvider::Core::SetContext(
+    const openfeature::EvaluationContext& ctx) {
+  if (config_.client_evaluated) return absl::OkStatus();
+  const std::shared_ptr<Session> session = this->session();
+  if (session == nullptr) {
+    return absl::FailedPreconditionError("the provider is not registered");
+  }
+  const absl::StatusOr<Attributes> context =
+      internal::MapEvaluationContext(ctx);
+  if (!context.ok()) return context.status();
+  const Clock::time_point deadline =
+      Clock::now() + config_.options.wait_for_ready;
+  const std::unique_lock<std::timed_mutex> lock(session->context_mutex,
+                                                deadline);
+  if (lock.owns_lock() && HoldContext(*session, *context, deadline, true)) {
+    return absl::OkStatus();
+  }
+  return absl::DeadlineExceededError(
+      "the context's features have not arrived");
+}
+
+template <typename T>
+std::unique_ptr<ResolutionDetails<T>> FeatureHubProvider::Core::Resolve(
+    std::string_view flag, T default_value,
+    const openfeature::EvaluationContext& ctx) {
+  const auto not_ready = [&default_value](std::string message) {
+    return ErrorDetails(std::move(default_value), ErrorCode::kProviderNotReady,
+                        std::move(message));
+  };
+  try {
+    const std::shared_ptr<Session> session = this->session();
+    if (session == nullptr) return not_ready("the provider is not registered");
+    FeatureRepository& repository = *session->repository;
+    const Readiness readiness = repository.readiness();
+    if (readiness == Readiness::kFailed) {
+      return ErrorDetails(std::move(default_value), ErrorCode::kProviderFatal,
+                          repository.failure_message());
+    }
+    if (readiness == Readiness::kNotReady) {
+      return not_ready("no features have arrived yet");
+    }
+    const absl::StatusOr<Attributes> context =
+        internal::MapEvaluationContext(ctx);
+    if (!context.ok()) {
+      return ErrorDetails(std::move(default_value), ErrorCode::kInvalidContext,
+                          std::string(context.status().message()));
+    }
+
+    const Clock::time_point deadline =
+        Clock::now() + config_.options.wait_for_ready;
+    std::unique_lock<std::timed_mutex> one_context;
+    if (!config_.client_evaluated) {
+      one_context =
+          std::unique_lock<std::timed_mutex>(session->context_mutex, deadline);
+      if (!one_context.owns_lock() ||
+          !HoldContext(*session, *context, deadline, false)) {
+        return not_ready("the features for this context have not arrived");
+      }
+    }
+    if (session->transport != nullptr) {
+      session->transport->RefreshIfStale(
+          std::max(std::chrono::milliseconds(0),
+                   std::chrono::duration_cast<std::chrono::milliseconds>(
+                       deadline - Clock::now())));
+    }
+    return ResolveFromEvaluation(
+        flag, std::move(default_value),
+        repository.impl().Evaluate(flag, *context,
+                                   config_.options.interceptors));
+  } catch (const std::exception& e) {
+    return ErrorDetails(std::move(default_value), ErrorCode::kGeneral,
+                        e.what());
+  } catch (...) {
+    return ErrorDetails(std::move(default_value), ErrorCode::kGeneral,
+                        "an unknown exception was thrown");
+  }
+}
+
+FeatureHubProvider::FeatureHubProvider(std::shared_ptr<Core> core)
+    : core_(std::move(core)) {}
+
+FeatureHubProvider::~FeatureHubProvider() { core_->Shutdown(); }
+
+absl::StatusOr<std::shared_ptr<FeatureHubProvider>> FeatureHubProvider::Create(
+    ProviderOptions options) {
+  absl::StatusOr<internal::Config> config =
+      internal::ResolveConfig(std::move(options));
+  if (!config.ok()) return config.status();
+  return std::shared_ptr<FeatureHubProvider>(
+      new FeatureHubProvider(std::make_shared<Core>(*std::move(config))));
+}
+
+openfeature::Metadata FeatureHubProvider::GetMetadata() const {
+  return {"FeatureHub"};
+}
+
+absl::Status FeatureHubProvider::Init(
+    const openfeature::EvaluationContext& ctx) {
+  try {
+    return core_->Init(ctx);
+  } catch (const std::exception& e) {
+    return absl::InternalError(e.what());
+  }
+}
+
+absl::Status FeatureHubProvider::Shutdown() {
+  core_->Shutdown();
+  return absl::OkStatus();
+}
+
+absl::StatusOr<std::unique_ptr<openfeature::BoolResolutionDetails>>
+FeatureHubProvider::GetBooleanEvaluation(
+    std::string_view flag, bool default_value,
+    const openfeature::EvaluationContext& ctx) {
+  return core_->Resolve<bool>(flag, default_value, ctx);
+}
+
+absl::StatusOr<std::unique_ptr<openfeature::StringResolutionDetails>>
+FeatureHubProvider::GetStringEvaluation(
+    std::string_view flag, std::string_view default_value,
+    const openfeature::EvaluationContext& ctx) {
+  return core_->Resolve<std::string>(flag, std::string(default_value), ctx);
+}
+
+absl::StatusOr<std::unique_ptr<openfeature::IntResolutionDetails>>
+FeatureHubProvider::GetIntegerEvaluation(
+    std::string_view flag, int64_t default_value,
+    const openfeature::EvaluationContext& ctx) {
+  return core_->Resolve<int64_t>(flag, default_value, ctx);
+}
+
+absl::StatusOr<std::unique_ptr<openfeature::DoubleResolutionDetails>>
+FeatureHubProvider::GetDoubleEvaluation(
+    std::string_view flag, double default_value,
+    const openfeature::EvaluationContext& ctx) {
+  return core_->Resolve<double>(flag, default_value, ctx);
+}
+
+absl::StatusOr<std::unique_ptr<openfeature::ObjectResolutionDetails>>
+FeatureHubProvider::GetObjectEvaluation(
+    std::string_view flag, openfeature::Value default_value,
+    const openfeature::EvaluationContext& ctx) {
+  return core_->Resolve<Value>(flag, std::move(default_value), ctx);
+}
+
+int FeatureHubProvider::AddEventListener(EventListener listener) {
+  return core_->AddEventListener(std::move(listener));
+}
+
+void FeatureHubProvider::RemoveEventListener(int id) {
+  core_->RemoveEventListener(id);
+}
+
+bool FeatureHubProvider::IsReady() const {
+  const auto repository = core_->repository();
+  if (repository == nullptr) return false;
+  const Readiness readiness = repository->readiness();
+  return readiness == Readiness::kReady || readiness == Readiness::kStale;
+}
+
+bool FeatureHubProvider::connection_failed() const {
+  const auto repository = core_->repository();
+  return repository != nullptr && repository->connection_failed();
+}
+
+bool FeatureHubProvider::environment_stale() const {
+  const auto repository = core_->repository();
+  return repository != nullptr && repository->environment_stale();
+}
+
+int FeatureHubProvider::AddConnectionEventListener(
+    FeatureRepository::ConnectionEventListener listener) {
+  return core_->AddConnectionEventListener(std::move(listener));
+}
+
+void FeatureHubProvider::RemoveConnectionEventListener(int id) {
+  core_->RemoveConnectionEventListener(id);
+}
+
+absl::Status FeatureHubProvider::SetContext(
+    const openfeature::EvaluationContext& ctx) {
+  return core_->SetContext(ctx);
+}
+
+}  // namespace featurehub

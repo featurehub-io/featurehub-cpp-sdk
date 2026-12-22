@@ -1,0 +1,102 @@
+#ifndef FEATUREHUB_SRC_REPOSITORY_IMPL_H_
+#define FEATUREHUB_SRC_REPOSITORY_IMPL_H_
+
+#include <chrono>
+#include <condition_variable>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <vector>
+
+#include "src/dispatcher.h"
+#include "featurehub/interceptor.h"
+#include "featurehub/logger.h"
+#include "featurehub/repository.h"
+#include "src/strategies.h"
+
+namespace featurehub {
+
+// What a flag evaluates to, before OpenFeature's rules are applied.
+struct Evaluation {
+  std::shared_ptr<const FeatureState> feature;  // null if there is none
+  nlohmann::json value;
+  std::optional<std::string> strategy_id;
+  bool split = false;
+};
+
+class FeatureRepository::Impl {
+ public:
+  using Clock = std::chrono::steady_clock;
+
+  void SetLog(LogHandler log);
+  void Log(LogLevel level, std::string_view message) const;
+
+  // Replaces the context features are fetched for. Ready becomes Stale until
+  // they arrive. Does nothing if it is the same one. Returns true if it
+  // changed.
+  bool ChangeContext(const internal::Attributes& attributes);
+
+  // Whether the features held are for the current context.
+  bool HoldsCurrentContext() const;
+  bool stopped() const;  // connection failed, or environment stale
+
+  // Waits for features (for the current context), or for it to be known that
+  // they will not come. Returns true if they are held.
+  bool WaitForFeatures(Clock::time_point deadline);
+  // Ends every wait for good.
+  void Close();
+
+  Evaluation Evaluate(
+      std::string_view key, const internal::Attributes& context,
+      const std::vector<std::shared_ptr<ValueInterceptor>>& interceptors) const;
+
+ private:
+  friend class FeatureRepository;
+  using Features =
+      std::map<std::string, std::shared_ptr<const FeatureState>, std::less<>>;
+
+  // These are called with the lock held.
+  bool Superseded(std::optional<uint64_t> generation) const {
+    return generation && *generation != context_.generation;
+  }
+  bool StoppedLocked() const { return connection_failed_ || environment_stale_; }
+  void SetReadiness(Readiness readiness);
+  // Nothing more will be fetched: if a change back to the context whose
+  // features are held was in progress, they are the ones it was to fetch.
+  void KeepHeldContext() {
+    if (context_.header == held_header_) held_generation_ = context_.generation;
+  }
+  void PostConnectionEvent(ConnectionEvent event);
+  void PostFeaturesChanged(std::vector<std::string> keys);
+
+  void Drain();
+
+  mutable std::mutex mutex_;
+  std::condition_variable changed_;
+  Features features_;
+  Readiness readiness_ = Readiness::kNotReady;
+  bool received_features_ = false;  // a full set, ever
+  bool connection_failed_ = false;
+  bool environment_stale_ = false;
+  bool closed_ = false;
+  std::string failure_message_;
+
+  SourceContext context_{0, {}, "", "0"};
+  // The context the features held were fetched for.
+  std::string held_header_;
+  uint64_t held_generation_ = 0;
+
+  int next_listener_ = 1;
+  internal::Listeners<ReadinessListener> readiness_listeners_;
+  internal::Listeners<ConnectionEventListener> connection_listeners_;
+  internal::Listeners<FeaturesChangedListener> features_listeners_;
+  internal::Dispatcher dispatcher_;
+  LogHandler log_;
+};
+
+}  // namespace featurehub
+
+#endif  // FEATUREHUB_SRC_REPOSITORY_IMPL_H_

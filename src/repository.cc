@@ -1,0 +1,403 @@
+#include "featurehub/repository.h"
+
+#include <algorithm>
+#include <set>
+#include <utility>
+
+#include "absl/strings/str_cat.h"
+#include "src/context.h"
+#include "src/repository_impl.h"
+
+namespace featurehub {
+namespace {
+
+// A feature's id never changes, so one with the same key and another id is
+// another feature: the old one was deleted, and a new one made with its key.
+bool Replaces(const FeatureState& incoming, const FeatureState& held,
+              bool from_feature_hub_full_set) {
+  if (from_feature_hub_full_set && !incoming.id.empty() && !held.id.empty() &&
+      incoming.id != held.id) {
+    return true;
+  }
+  if (incoming.version != held.version) return incoming.version > held.version;
+  // At the same version, the context or the source may have changed.
+  return incoming.value != held.value ||
+         incoming.strategy_id != held.strategy_id || incoming.id != held.id ||
+         incoming.type != held.type;
+}
+
+}  // namespace
+
+void FeatureRepository::Impl::SetLog(LogHandler log) { log_ = std::move(log); }
+
+void FeatureRepository::Impl::Log(LogLevel level,
+                                  std::string_view message) const {
+  if (log_) log_(level, message);
+}
+
+void FeatureRepository::Impl::Drain() {
+  dispatcher_.Drain(
+      [this] { Log(LogLevel::kError, "a feature listener threw an exception"); });
+}
+
+void FeatureRepository::Impl::SetReadiness(Readiness readiness) {
+  if (readiness_ == readiness) return;
+  readiness_ = readiness;
+  for (const auto& [id, listener] : readiness_listeners_) {
+    dispatcher_.Post([listener = listener, readiness] { listener(readiness); });
+  }
+}
+
+void FeatureRepository::Impl::PostConnectionEvent(ConnectionEvent event) {
+  for (const auto& [id, listener] : connection_listeners_) {
+    dispatcher_.Post([listener = listener, event] { listener(event); });
+  }
+}
+
+void FeatureRepository::Impl::PostFeaturesChanged(
+    std::vector<std::string> keys) {
+  if (keys.empty()) return;
+  for (const auto& [id, listener] : features_listeners_) {
+    dispatcher_.Post([listener = listener, keys] { listener(keys); });
+  }
+}
+
+bool FeatureRepository::Impl::ChangeContext(
+    const internal::Attributes& attributes) {
+  SourceContext context;
+  context.attributes = internal::WireAttributes(attributes);
+  context.header = internal::ContextHeader(context.attributes);
+  context.sha = internal::ContextSha(context.header);
+  {
+    const std::lock_guard<std::mutex> lock(mutex_);
+    if (context.header == context_.header) return false;
+    context.generation = context_.generation + 1;
+    context_ = std::move(context);
+    if (StoppedLocked()) {
+      // Nothing can be fetched any more: the features held still serve their
+      // own context, if this is it.
+      KeepHeldContext();
+    } else if (!received_features_) {
+      held_generation_ = context_.generation;
+      held_header_ = context_.header;
+    } else if (readiness_ == Readiness::kReady) {
+      SetReadiness(Readiness::kStale);
+    }
+  }
+  Drain();
+  return true;
+}
+
+bool FeatureRepository::Impl::HoldsCurrentContext() const {
+  const std::lock_guard<std::mutex> lock(mutex_);
+  return received_features_ && held_generation_ == context_.generation;
+}
+
+bool FeatureRepository::Impl::stopped() const {
+  const std::lock_guard<std::mutex> lock(mutex_);
+  return StoppedLocked();
+}
+
+bool FeatureRepository::Impl::WaitForFeatures(Clock::time_point deadline) {
+  std::unique_lock<std::mutex> lock(mutex_);
+  const auto held = [this] {
+    return received_features_ && held_generation_ == context_.generation;
+  };
+  changed_.wait_until(lock, deadline, [this, &held] {
+    return held() || StoppedLocked() || closed_;
+  });
+  return held() && !closed_;
+}
+
+void FeatureRepository::Impl::Close() {
+  {
+    const std::lock_guard<std::mutex> lock(mutex_);
+    closed_ = true;
+  }
+  changed_.notify_all();
+}
+
+Evaluation FeatureRepository::Impl::Evaluate(
+    std::string_view key, const internal::Attributes& context,
+    const std::vector<std::shared_ptr<ValueInterceptor>>& interceptors) const {
+  Evaluation result;
+  {
+    const std::lock_guard<std::mutex> lock(mutex_);
+    const auto it = features_.find(key);
+    if (it == features_.end()) return result;
+    result.feature = it->second;
+  }
+  const FeatureState& feature = *result.feature;
+  for (const auto& interceptor : interceptors) {
+    if (interceptor == nullptr ||
+        (feature.locked && !interceptor->AllowLockOverride())) {
+      continue;
+    }
+    if (std::optional<nlohmann::json> value = interceptor->Intercept(feature)) {
+      result.value = *std::move(value);
+      return result;
+    }
+  }
+  if (feature.strategies.empty()) {
+    result.value = feature.value;
+    result.strategy_id = feature.strategy_id;
+    return result;
+  }
+  const auto match = internal::MatchStrategies(
+      feature.strategies, feature.id, context, std::chrono::system_clock::now());
+  if (match) {
+    result.value = match->strategy->value;
+    result.strategy_id = match->strategy->id;
+    result.split = match->split;
+  } else {
+    result.value = feature.value;
+  }
+  return result;
+}
+
+FeatureRepository::FeatureRepository() : impl_(std::make_unique<Impl>()) {}
+FeatureRepository::~FeatureRepository() = default;
+
+NotifyResult FeatureRepository::NotifyFeatures(
+    const nlohmann::json& features, FeatureSource source,
+    std::optional<uint64_t> generation) {
+  Impl& r = *impl_;
+  if (!features.is_array()) {
+    r.Log(LogLevel::kError, "ignored a set of features that is not a list");
+    return NotifyResult::kInvalid;
+  }
+  // A set can hold a key twice, from two environments: the highest version is
+  // taken, or the last of those with the same one.
+  std::map<std::string, FeatureState> incoming;
+  for (const nlohmann::json& json : features) {
+    if (auto feature = FeatureState::FromJson(json)) {
+      const auto it = incoming.find(feature->key);
+      if (it == incoming.end() || feature->version >= it->second.version) {
+        incoming[feature->key] = *std::move(feature);
+      }
+    } else {
+      r.Log(LogLevel::kWarning, "skipped an entry that is not a feature");
+    }
+  }
+
+  const bool from_feature_hub = source == FeatureSource::kFeatureHub;
+  {
+    const std::lock_guard<std::mutex> lock(r.mutex_);
+    if (r.Superseded(generation)) return NotifyResult::kSuperseded;
+    Impl::Features updated;
+    std::vector<std::string> changed;
+    for (auto& [key, feature] : incoming) {
+      const auto held = r.features_.find(key);
+      updated[key] =
+          held != r.features_.end() &&
+                  !Replaces(feature, *held->second, from_feature_hub)
+              ? held->second
+              : std::make_shared<const FeatureState>(std::move(feature));
+    }
+    for (const auto& [key, feature] : updated) {
+      const auto held = r.features_.find(key);
+      if (held == r.features_.end() ||
+          held->second->version != feature->version ||
+          held->second->id != feature->id) {
+        changed.push_back(key);
+      }
+    }
+    for (const auto& [key, feature] : r.features_) {
+      if (updated.find(key) == updated.end()) changed.push_back(key);
+    }
+    r.features_ = std::move(updated);
+
+    const bool first = !r.received_features_;
+    r.received_features_ = true;
+    r.held_generation_ = r.context_.generation;
+    r.held_header_ = r.context_.header;
+    if (!first) r.PostFeaturesChanged(std::move(changed));
+    if (r.readiness_ != Readiness::kFailed) {
+      const bool stale = r.StoppedLocked();
+      // NotReady only becomes Stale by way of Ready.
+      if (r.readiness_ == Readiness::kNotReady || !stale) {
+        r.SetReadiness(Readiness::kReady);
+      }
+      if (stale) r.SetReadiness(Readiness::kStale);
+    }
+  }
+  r.changed_.notify_all();
+  r.Drain();
+  return NotifyResult::kApplied;
+}
+
+NotifyResult FeatureRepository::NotifyFeature(
+    const nlohmann::json& json, std::optional<uint64_t> generation) {
+  Impl& r = *impl_;
+  auto feature = FeatureState::FromJson(json);
+  if (!feature) {
+    r.Log(LogLevel::kWarning, "ignored an update that is not a feature");
+    return NotifyResult::kInvalid;
+  }
+  {
+    const std::lock_guard<std::mutex> lock(r.mutex_);
+    // While a context change waits for its full set, the features held are
+    // another context's: an update must not be mixed in with them.
+    if (r.Superseded(generation) ||
+        r.held_generation_ != r.context_.generation) {
+      return NotifyResult::kSuperseded;
+    }
+    const std::string key = feature->key;
+    const auto held = r.features_.find(key);
+    if (held != r.features_.end() &&
+        !Replaces(*feature, *held->second, false)) {
+      return NotifyResult::kApplied;
+    }
+    const bool changed = held == r.features_.end() ||
+                         held->second->version != feature->version ||
+                         held->second->id != feature->id;
+    r.features_[key] = std::make_shared<const FeatureState>(*std::move(feature));
+    if (changed && r.received_features_) r.PostFeaturesChanged({key});
+  }
+  r.Drain();
+  return NotifyResult::kApplied;
+}
+
+NotifyResult FeatureRepository::NotifyDeleteFeature(
+    const nlohmann::json& json, std::optional<uint64_t> generation) {
+  Impl& r = *impl_;
+  const auto text = [&json](const char* name) -> std::string {
+    if (!json.is_object()) return "";
+    const auto it = json.find(name);
+    return it != json.end() && it->is_string() ? it->get<std::string>() : "";
+  };
+  const std::string key = text("key");
+  const std::string id = text("id");
+  if (key.empty() && id.empty()) {
+    r.Log(LogLevel::kWarning, "ignored a deletion that does not name a feature");
+    return NotifyResult::kInvalid;
+  }
+  {
+    const std::lock_guard<std::mutex> lock(r.mutex_);
+    if (r.Superseded(generation) ||
+        r.held_generation_ != r.context_.generation) {
+      return NotifyResult::kSuperseded;
+    }
+    const auto it = std::find_if(
+        r.features_.begin(), r.features_.end(), [&](const auto& entry) {
+          // One with the key and another id was made since.
+          return id.empty() ? entry.first == key : entry.second->id == id;
+        });
+    if (it == r.features_.end()) return NotifyResult::kApplied;
+    const std::string deleted = it->first;
+    r.features_.erase(it);
+    if (r.received_features_) r.PostFeaturesChanged({deleted});
+  }
+  r.Drain();
+  return NotifyResult::kApplied;
+}
+
+void FeatureRepository::NotifyBye() {
+  impl_->Log(LogLevel::kDebug, "the connection ended, and will be made again");
+}
+
+void FeatureRepository::NotifyFailure(std::string message) {
+  Impl& r = *impl_;
+  {
+    const std::lock_guard<std::mutex> lock(r.mutex_);
+    if (r.connection_failed_) return;
+    r.connection_failed_ = true;
+    r.KeepHeldContext();
+    r.failure_message_ = message;
+    if (r.received_features_) {
+      r.SetReadiness(Readiness::kStale);
+    } else {
+      r.SetReadiness(Readiness::kFailed);
+    }
+    r.PostConnectionEvent(ConnectionEvent::kConnectionFailed);
+  }
+  r.changed_.notify_all();
+  r.Log(LogLevel::kError,
+        absl::StrCat("the connection has stopped for good: ", message));
+  r.Drain();
+}
+
+void FeatureRepository::MarkEnvironmentStale() {
+  Impl& r = *impl_;
+  {
+    const std::lock_guard<std::mutex> lock(r.mutex_);
+    if (r.environment_stale_) return;
+    r.environment_stale_ = true;
+    r.KeepHeldContext();
+    if (r.readiness_ == Readiness::kReady) r.SetReadiness(Readiness::kStale);
+    r.PostConnectionEvent(ConnectionEvent::kEnvironmentStale);
+  }
+  r.changed_.notify_all();
+  r.Log(LogLevel::kWarning,
+        "the environment is stale: its features will not be updated again");
+  r.Drain();
+}
+
+Readiness FeatureRepository::readiness() const {
+  const std::lock_guard<std::mutex> lock(impl_->mutex_);
+  return impl_->readiness_;
+}
+
+bool FeatureRepository::connection_failed() const {
+  const std::lock_guard<std::mutex> lock(impl_->mutex_);
+  return impl_->connection_failed_;
+}
+
+bool FeatureRepository::environment_stale() const {
+  const std::lock_guard<std::mutex> lock(impl_->mutex_);
+  return impl_->environment_stale_;
+}
+
+std::string FeatureRepository::failure_message() const {
+  const std::lock_guard<std::mutex> lock(impl_->mutex_);
+  return impl_->failure_message_;
+}
+
+SourceContext FeatureRepository::CurrentContext() const {
+  const std::lock_guard<std::mutex> lock(impl_->mutex_);
+  return impl_->context_;
+}
+
+int FeatureRepository::AddReadinessListener(ReadinessListener listener) {
+  const std::lock_guard<std::mutex> lock(impl_->mutex_);
+  impl_->readiness_listeners_[impl_->next_listener_] = std::move(listener);
+  return impl_->next_listener_++;
+}
+
+int FeatureRepository::AddConnectionEventListener(
+    ConnectionEventListener listener) {
+  Impl& r = *impl_;
+  int id = 0;
+  {
+    const std::lock_guard<std::mutex> lock(r.mutex_);
+    id = r.next_listener_++;
+    // An event that has happened is not told again: tell this one now.
+    if (r.connection_failed_) {
+      r.dispatcher_.Post(
+          [listener] { listener(ConnectionEvent::kConnectionFailed); });
+    }
+    if (r.environment_stale_) {
+      r.dispatcher_.Post(
+          [listener] { listener(ConnectionEvent::kEnvironmentStale); });
+    }
+    r.connection_listeners_[id] = std::move(listener);
+  }
+  r.Drain();
+  return id;
+}
+
+int FeatureRepository::AddFeaturesChangedListener(
+    FeaturesChangedListener listener) {
+  const std::lock_guard<std::mutex> lock(impl_->mutex_);
+  impl_->features_listeners_[impl_->next_listener_] = std::move(listener);
+  return impl_->next_listener_++;
+}
+
+void FeatureRepository::RemoveListener(int id) {
+  const std::lock_guard<std::mutex> lock(impl_->mutex_);
+  impl_->readiness_listeners_.erase(id);
+  impl_->connection_listeners_.erase(id);
+  impl_->features_listeners_.erase(id);
+}
+
+}  // namespace featurehub

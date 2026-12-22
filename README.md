@@ -1,0 +1,320 @@
+# FeatureHub OpenFeature provider for C++
+
+A [FeatureHub](https://featurehub.io) provider for the
+[OpenFeature C++ SDK](https://github.com/open-feature/cpp-sdk). Your code reads
+features through OpenFeature; there is no separate FeatureHub client API.
+
+- Streaming (server-sent events), active polling and passive polling
+- Client-evaluated and server-evaluated API keys
+- Rollout strategies evaluated locally, giving the same results as FeatureHub's
+  other SDKs
+- Change events, interceptors, feature stores, custom transports
+- Updating features from code
+- An optional local YAML file, for development and tests
+
+It needs C++17, libcurl 7.68 or later, and Linux or macOS.
+
+## Quick start
+
+```cpp
+#include <iostream>
+
+#include "featurehub/provider.h"
+#include "openfeature/openfeature_api.h"
+
+int main() {
+  featurehub::ProviderOptions options;
+  options.edge_url = "https://edge.example.com";
+  options.api_key = "default/0f3b.../aBcD*eFgH";
+
+  auto provider = featurehub::FeatureHubProvider::Create(options);
+  if (!provider.ok()) {
+    std::cerr << provider.status() << "\n";
+    return 1;
+  }
+
+  auto& api = openfeature::OpenFeatureAPI::GetInstance();
+  api.SetProviderAndWait(*provider);  // waits for the first features
+  auto client = api.GetClient();
+
+  const auto user = openfeature::EvaluationContext::Builder()
+                        .WithTargetingKey("user-1234")
+                        .WithAttribute("country", "new_zealand")
+                        .Build();
+  if (client->GetBooleanValue("new-checkout", false, user)) {
+    std::cout << "the new checkout\n";
+  }
+  api.Shutdown();
+}
+```
+
+With `FEATUREHUB_EDGE_URL` and `FEATUREHUB_CLIENT_API_KEY` set, `Create()` needs
+no options.
+
+## Installing
+
+### CMake
+
+```cmake
+include(FetchContent)
+FetchContent_Declare(featurehub
+  GIT_REPOSITORY https://github.com/featurehub-io/featurehub-cpp-sdk.git
+  GIT_TAG main)
+FetchContent_MakeAvailable(featurehub)
+
+target_link_libraries(my_app PRIVATE featurehub::openfeature)
+# and, for the local YAML file:
+target_link_libraries(my_app PRIVATE featurehub::local_yaml)
+```
+
+libcurl must be installed (`libcurl4-openssl-dev` on Debian). PCRE2 (its 16-bit
+library), Abseil, nlohmann/json and yaml-cpp are used if they are installed, and
+downloaded otherwise. The OpenFeature SDK has no CMake build, so its source is
+downloaded and built, unless your project already defines the target
+`openfeature::sdk`.
+
+Set `FEATUREHUB_LOCAL_YAML` to `OFF` to leave out the YAML library and yaml-cpp.
+
+### Bazel
+
+The OpenFeature SDK is not in the Bazel Central Registry, and overrides only
+count in the root module, so your `MODULE.bazel` needs both:
+
+```starlark
+bazel_dep(name = "featurehub_openfeature", version = "0.1.0")
+git_override(
+    module_name = "featurehub_openfeature",
+    commit = "...",
+    remote = "https://github.com/featurehub-io/featurehub-cpp-sdk.git",
+)
+
+bazel_dep(name = "openfeature_cpp_sdk", version = "0.1.5")
+git_override(
+    module_name = "openfeature_cpp_sdk",
+    commit = "bccb1b10bd2e12e2bb070574e48a67b956928c95",
+    remote = "https://github.com/open-feature/cpp-sdk.git",
+)
+```
+
+Depend on `@featurehub_openfeature//:openfeature`, and
+`@featurehub_openfeature//:local_yaml` for the YAML file. Build with
+`--cxxopt=-std=c++17` or later.
+
+## Which API key
+
+A **client-evaluated** key (it contains a `*`) sends every feature's rollout
+strategies to the provider, which evaluates each flag for the context it is read
+with. Use one wherever a process serves many users.
+
+With a **server-evaluated** key, FeatureHub evaluates the features, and the
+provider holds them for one context at a time. Reading a flag for another
+context fetches that context's features and waits for them. It suits a process
+that acts for one user, such as a desktop application. `SetContext` fetches a
+context's features ahead of time, or asks again after a failure.
+
+## Streaming or polling
+
+The provider streams by default, so changes arrive within moments. To poll:
+
+```cpp
+options.mode = featurehub::ConnectMode::kActivePolling;
+options.poll_interval = std::chrono::seconds(30);
+```
+
+| Mode | Behaviour |
+|---|---|
+| `kStreaming` | A connection stays open, and changes are pushed. |
+| `kActivePolling` | Fetches every interval. |
+| `kPassivePolling` | Fetches when a flag is read, if the features are older than the interval. |
+
+An interval is at least 5 seconds, or 0 to fetch once and never again. FeatureHub
+can ask for a different interval, which then applies.
+
+## Configuration
+
+A setting in code wins over the environment.
+
+| Option | Environment variable | Default |
+|---|---|---|
+| `edge_url` | `FEATUREHUB_EDGE_URL` | |
+| `api_key` | `FEATUREHUB_CLIENT_API_KEY`, then `FEATUREHUB_SERVER_API_KEY` | |
+| `mode` | `FEATUREHUB_CONNECT_TYPE`: `streaming`, `active`, `passive` | streaming, or active if there is an interval |
+| `poll_interval` | `FEATUREHUB_CONNECT_INTERVAL` | |
+| `wait_for_ready` | | `10s` |
+| `request_timeout` | `FEATUREHUB_POLLING_REQ_TIMEOUT` | `8s` |
+| `connect_timeout` | `FEATUREHUB_SSE_CONNECT_TIMEOUT` | `30s` |
+| `read_timeout` | `FEATUREHUB_SSE_READ_TIMEOUT` | `6m` |
+| `reconnect_policy.network_delay` | `FEATUREHUB_SSE_INITIAL_RETRY_DELAY` | `3s` |
+| `reconnect_policy.max_delay` | `FEATUREHUB_SSE_MAX_RETRY_DELAY` | `5m` |
+| `reconnect_policy.multiplier` | `FEATUREHUB_SSE_BACKOFF_MULTIPLIER` | `2` |
+| `headers`, `proxy`, `configure_curl`, `log` | | |
+
+Durations in the environment are a number and a unit: `500ms`, `30s`, `1.5m`,
+`1h`.
+
+`configure_curl` is called with each request's `CURL*` handle, for anything else
+libcurl can do:
+
+```cpp
+options.configure_curl = [](void* curl) {
+  curl_easy_setopt(static_cast<CURL*>(curl), CURLOPT_CAINFO, "/etc/my-ca.pem");
+};
+```
+
+## Contexts
+
+The targeting key becomes FeatureHub's `userkey`. Attribute names are
+case-insensitive. Values can be strings, numbers, booleans, times
+(`std::chrono::system_clock::time_point` or `absl::Time`), or lists of those. A
+structure, or a type the provider does not know, gives `INVALID_CONTEXT`.
+
+## What a resolution returns
+
+| Reason | Meaning |
+|---|---|
+| `STATIC` | The feature's own value. |
+| `TARGETING_MATCH` | A rollout strategy matched. The variant is its id. |
+| `SPLIT` | A percentage rollout matched. The variant is its id. |
+| `DISABLED` | The feature has no value set, so you get your default. |
+| `ERROR` | You get your default, and an error code. |
+
+| Error code | Meaning |
+|---|---|
+| `PROVIDER_NOT_READY` | No features yet, or not yet for this context. |
+| `PROVIDER_FATAL` | FeatureHub rejected the connection before any features arrived. |
+| `FLAG_NOT_FOUND` | There is no such feature. |
+| `TYPE_MISMATCH` | The feature is of another type, or an integer was asked for and the number is not whole. |
+| `PARSE_ERROR` | A JSON feature's value is not valid JSON. |
+| `INVALID_CONTEXT` | The context has a value FeatureHub cannot represent. |
+
+Object flags read `JSON` features whose value is a JSON object. Flag metadata has
+the feature's properties, with `featureVersion` and `featureType`.
+
+## Events
+
+The OpenFeature C++ SDK has no provider events yet, so listen on the provider:
+
+```cpp
+(*provider)->AddEventListener([](const featurehub::ProviderEvent& event) {
+  if (event.type == featurehub::ProviderEventType::kConfigurationChanged) {
+    for (const std::string& key : event.flags_changed) { /* ... */ }
+  }
+});
+```
+
+| Event | When |
+|---|---|
+| `kReady` | The first features arrived. |
+| `kError` | They did not arrive within `wait_for_ready`, or FeatureHub rejected the connection. |
+| `kStale` | The connection stopped for good. Flags still resolve, from the last features. |
+| `kConfigurationChanged` | Features were added, removed or changed. |
+
+If the first features arrive after `wait_for_ready`, `kReady` follows the
+`kError` and flags resolve normally. OpenFeature's own
+`client->GetProviderStatus()` cannot follow that, and stays `kError`; use
+`provider->IsReady()` for a health check.
+
+Listeners run on the provider's threads, so should not block.
+
+## Overriding values
+
+An interceptor can replace a feature's value:
+
+```cpp
+class Overrides : public featurehub::ValueInterceptor {
+ public:
+  std::optional<nlohmann::json> Intercept(
+      const featurehub::FeatureState& feature) override {
+    if (feature.key == "page-size") return 50;
+    return std::nullopt;
+  }
+  // By default a locked feature is overridden too.
+  bool AllowLockOverride() const override { return false; }
+};
+options.interceptors.push_back(std::make_shared<Overrides>());
+```
+
+### From a local YAML file
+
+```yaml
+# featurehub-features.yaml, or the file FEATUREHUB_LOCAL_YAML names
+flagValues:
+  new-checkout: true
+  page-size: 25
+  welcome-title: Hello
+  payment: {provider: acme}
+```
+
+```cpp
+#include "featurehub/local_yaml.h"
+
+options.stores.push_back(std::make_shared<featurehub::LocalYamlFeatureStore>());
+options.interceptors.push_back(
+    std::make_shared<featurehub::LocalYamlValueInterceptor>());
+```
+
+The interceptor overrides the values of features FeatureHub has. The store
+creates the features themselves, so with both, and no Edge URL or API key, the
+provider works without FeatureHub.
+
+## Other sources of features
+
+A `FeatureStore` (`featurehub/store.h`) gives the provider features before it
+connects. A `transport_factory` (`featurehub/transport.h`) replaces the
+connection altogether: a `Transport` gives the features it receives to the
+`FeatureRepository`.
+
+## Updating features
+
+```cpp
+#include "featurehub/feature_updater.h"
+
+auto updater = featurehub::FeatureUpdater::Create();  // or with options
+if (updater.ok()) {
+  featurehub::FeatureUpdate update;
+  update.lock = false;  // a locked feature cannot be changed
+  update.value = "Welcome back";
+  const auto result = updater->Update("welcome-title", update);
+  if (!result.success()) std::cerr << ToString(result.outcome) << "\n";
+}
+```
+
+The API key's service account needs permission to change values, and to lock or
+unlock.
+
+## Not supported
+
+- OpenFeature tracking: the C++ SDK has none.
+- Redis and Memcache stores, reading features from your own server's snapshot
+  endpoint, and more than one API key, which some other FeatureHub SDKs have.
+- Windows, which is untested.
+
+`REGEX` conditions follow JavaScript's rules, on PCRE2. A lookbehind of unlimited
+length, such as `(?<=a+)`, and inline modifiers such as `(?i:a)` never match.
+
+## Example
+
+[`examples/todo-server`](examples/todo-server) is an HTTP server that evaluates
+features for each request's user:
+
+```shell
+cmake -S . -B build && cmake --build build -j 8
+FEATUREHUB_EDGE_URL=... FEATUREHUB_CLIENT_API_KEY=... \
+  build/examples/todo-server/todo_server
+```
+
+## Developing
+
+```shell
+cmake -S . -B build
+cmake --build build -j 8
+ctest --test-dir build -j 8 --output-on-failure
+```
+
+Add `-DFEATUREHUB_SANITIZE=address,undefined` or `-DFEATUREHUB_SANITIZE=thread`
+for the sanitizers. `bazel test //...` runs the same tests.
+
+The behaviour is specified in
+[featurehub-sdk-docs](https://github.com/featurehub-io/featurehub-sdk-docs).
+`test/fixtures/typescript_golden.json` is a copy of its conformance suite, and
+must stay identical to it.
