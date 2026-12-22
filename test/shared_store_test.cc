@@ -635,6 +635,35 @@ TEST(ReadOnly, ConfigurationAndOrder) {
   EXPECT_FALSE(FeatureHubProvider::Create(options).ok());
 }
 
+TEST(Stores, StayAttachedAfterATimeout) {
+  struct Late : FeatureStore {
+    absl::Status Attach(const FeatureStoreTarget& target) override {
+      repository = target.repository;
+      return absl::OkStatus();
+    }
+    void Close() override { ++closes; }
+    std::shared_ptr<FeatureRepository> repository;
+    int closes = 0;
+  };
+  TestServer server(
+      [](const Request&, int, TestServer::Reply& r) { r.Send(503); });
+  const auto store = std::make_shared<Late>();
+  ProviderOptions options = PollingOptions(server, 60s);
+  options.stores = {store};
+  options.wait_for_ready = 100ms;
+  const auto provider = Make(options);
+  EventLog log(*provider);
+  EXPECT_FALSE(provider->Init(User("ling")).ok());
+  EXPECT_EQ(store->closes, 0);
+  store->repository->NotifyFeatures(
+      nlohmann::json::array({Feature("1", "kwong", 1, "STRING", "pastry")}),
+      FeatureSource::kStore);
+  EXPECT_EQ(Read(*provider, "kwong", User("ling")), "pastry");
+  EXPECT_EQ(log.events(), (std::vector<std::string>{"ERROR GENERAL", "READY"}));
+  EXPECT_TRUE(provider->Shutdown().ok());
+  EXPECT_EQ(store->closes, 1);
+}
+
 TEST(Stores, AreClosedOnRejectionAndShutdown) {
   struct Empty : MemoryStore {
     Empty() : MemoryStore("", true, 1) {}
