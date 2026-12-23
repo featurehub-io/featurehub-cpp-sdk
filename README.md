@@ -5,7 +5,8 @@ A [FeatureHub](https://featurehub.io) provider for the
 features through OpenFeature; there is no separate FeatureHub client API.
 
 - Streaming (server-sent events), active polling and passive polling
-- Client-evaluated and server-evaluated API keys
+- Client-evaluated API keys, for any number of users, and server-evaluated ones,
+  for one user
 - Rollout strategies evaluated locally, giving the same results as FeatureHub's
   other SDKs
 - Change events, interceptors, feature stores, custom transports
@@ -104,13 +105,17 @@ Depend on `@featurehub_openfeature//:openfeature`, and
 
 A **client-evaluated** key (it contains a `*`) sends every feature's rollout
 strategies to the provider, which evaluates each flag for the context it is read
-with. Use one wherever a process serves many users.
+with. A server that handles requests for many users needs one.
 
-With a **server-evaluated** key, FeatureHub evaluates the features, and the
-provider holds them for one context at a time. Reading a flag for another
-context fetches that context's features and waits for them. It suits a process
-that acts for one user, such as a desktop application. `SetContext` fetches a
-context's features ahead of time, or asks again after a failure.
+A **server-evaluated** key is for one user, one provider and one context, never
+more. FeatureHub evaluates the features for that user, so it suits a process that
+acts for one, such as a desktop application. If another user signs in, shut the
+provider down and create a new one.
+
+The user's own attributes can change, such as when they upgrade their plan. Call
+`SetContext` with the new ones, which fetches the features again and waits for
+them. It also asks again after a failure. Reading a flag with the new attributes
+fetches them too.
 
 ## Streaming or polling
 
@@ -167,6 +172,9 @@ The targeting key becomes FeatureHub's `userkey`. Attribute names are
 case-insensitive. Values can be strings, numbers, booleans, times
 (`std::chrono::system_clock::time_point` or `absl::Time`), or lists of those. A
 structure, or a type the provider does not know, gives `INVALID_CONTEXT`.
+
+Reading flags with a different user's context each time needs a client-evaluated
+key. A server-evaluated key is for [one user](#which-api-key).
 
 ## What a resolution returns
 
@@ -295,7 +303,7 @@ length, such as `(?<=a+)`, and inline modifiers such as `(?i:a)` never match.
 ## Example
 
 [`examples/todo-server`](examples/todo-server) is an HTTP server that evaluates
-features for each request's user:
+features for each request's user, so it needs a client-evaluated key:
 
 ```shell
 cmake -S . -B build && cmake --build build -j 8
