@@ -10,6 +10,7 @@
 #include "absl/strings/str_cat.h"
 #include "src/http.h"
 #include "src/js.h"
+#include "src/repository_impl.h"
 #include "src/thread_util.h"
 
 namespace featurehub::internal {
@@ -45,6 +46,11 @@ class PollingTransport::Worker {
     if (dead_ || wanted_ || (in_flight_ && in_flight_generation_ == current) ||
         succeeded_generation_ == current) {
       return;
+    }
+    const FeatureRepository::Impl& repository = target_.repository->impl();
+    if (failed_generation_ == current &&
+        repository.failed_polls > repository.failed_polls_when_asked) {
+      return;  // it failed while the caller was waiting to ask for it
     }
     wanted_ = true;
     if (in_flight_) cancel_.Cancel();  // for a context no longer wanted
@@ -104,6 +110,10 @@ class PollingTransport::Worker {
     if (outcome == Outcome::kDone) {
       succeeded_generation_ = context.generation;
       interval_ = server_interval.value_or(target_.poll_interval);
+    }
+    if (outcome == Outcome::kFailed) {
+      failed_generation_ = context.generation;
+      ++target_.repository->impl().failed_polls;
     }
     if (outcome == Outcome::kStopped) dead_ = true;
     // Measured from when the poll finished, so a slow server is not polled
@@ -229,6 +239,7 @@ class PollingTransport::Worker {
   bool in_flight_ = false;
   uint64_t in_flight_generation_ = 0;
   std::optional<uint64_t> succeeded_generation_;
+  std::optional<uint64_t> failed_generation_;
   std::optional<Clock::time_point> finished_at_;
   uint64_t finished_count_ = 0;
   std::optional<Clock::time_point> next_poll_;

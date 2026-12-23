@@ -1,7 +1,9 @@
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <future>
+#include <map>
 
 #include "test/provider_util.h"
 
@@ -315,6 +317,45 @@ TEST(Polling, EachContextGetsItsOwnValuesUnderContention) {
   for (std::thread& thread : threads) thread.join();
 }
 
+TEST(Polling, AReadNeverGivesAnotherContextsValue) {
+  for (const ConnectMode mode :
+       {ConnectMode::kStreaming, ConnectMode::kActivePolling,
+        ConnectMode::kPassivePolling}) {
+    SCOPED_TRACE(static_cast<int>(mode));
+    TestServer server([mode](const Request& request, int, Reply& r) {
+      if (mode != ConnectMode::kStreaming) {
+        return r.Send(200, WhoBody(request));
+      }
+      r.Stream();
+      r.Event("features", json::array({Feature("1", "who", 1, "STRING",
+                                               request.Header("x-featurehub"))})
+                              .dump());
+      (void)r.WaitForDrop();
+    });
+    const auto provider = Make(PollingOptions(server, 5ms, kServerKey, mode));
+    ASSERT_TRUE(provider->Init(User("ling")).ok());
+    std::atomic<int> right{0};
+    std::vector<std::thread> threads;
+    for (int i = 0; i < 16; ++i) {
+      threads.emplace_back([&, i] {
+        const std::string name = i % 2 == 0 ? "ling" : "orm";
+        // Few enough not to use up the machine's local ports.
+        for (int read = 0; read < 30; ++read) {
+          if (i >= 12) (void)provider->SetContext(User(name));
+          const std::string value = Read(*provider, "who", User(name));
+          if (value == "userkey=" + name) {
+            ++right;
+          } else {
+            EXPECT_EQ(value, "always wonder");
+          }
+        }
+      });
+    }
+    for (std::thread& thread : threads) thread.join();
+    EXPECT_GT(right, 16);
+  }
+}
+
 TEST(Polling, ALateContextIsWaitedForAgain) {
   TestServer server([](const Request& request, int n, Reply& r) {
     if (n == 2) r.Wait(500ms);
@@ -368,6 +409,167 @@ TEST(Polling, AskingForAContextAgain) {
   EXPECT_EQ(server.request_count(), 3);
   EXPECT_TRUE(provider->SetContext(User("orm")).ok());
   EXPECT_EQ(server.request_count(), 3);  // held
+}
+
+TEST(Polling, OneContextAskedForByManyThreadsIsOneRequest) {
+  // With and without a context change that comes while the provider starts.
+  for (const bool starting : {false, true}) {
+    for (const bool failing : {false, true}) {
+      SCOPED_TRACE((starting ? "starting" : "started") +
+                   std::string(failing ? ", failing" : ""));
+      TestServer server([&](const Request& request, int n, Reply& r) {
+        if (!starting && n == 1) return r.Send(200, WhoBody(request));
+        r.Wait(starting ? 0ms : 60ms);
+        failing ? r.Send(503) : r.Send(200, WhoBody(request));
+      });
+      ProviderOptions options = PollingOptions(server, 0ms, kServerKey);
+      options.wait_for_ready = 300ms;
+      const auto provider = Make(options);
+      if (!starting) ASSERT_TRUE(provider->Init(User("ling")).ok());
+      std::vector<std::thread> threads;
+      std::atomic<int> succeeded{0};
+      for (int i = 0; i < 20; ++i) {
+        threads.emplace_back([&, i] {
+          // Some join while the request is in flight.
+          std::this_thread::sleep_for(milliseconds(starting ? 0 : i));
+          const bool ok = starting ? provider->Init(User("orm")).ok()
+                                   : provider->SetContext(User("orm")).ok();
+          if (ok) ++succeeded;
+        });
+      }
+      for (std::thread& thread : threads) thread.join();
+      EXPECT_EQ(succeeded, failing ? 0 : 20);
+      const int expected = starting ? 1 : 2;
+      EXPECT_EQ(server.request_count(), expected);
+      // Asking once it has failed is a new request; when held it is none.
+      (void)provider->SetContext(User("orm"));
+      EXPECT_EQ(server.request_count(), expected + (failing ? 1 : 0));
+    }
+  }
+}
+
+// A start that was decided before a context change's request has finished.
+TEST(Polling, AContextChangeWhileStartingIsOneRequest) {
+  TestServer server([](const Request& request, int, Reply& r) {
+    r.Send(200, WhoBody(request));
+  });
+  for (int i = 1; i <= 30; ++i) {
+    const auto provider = Make(PollingOptions(server, 0ms, kServerKey));
+    std::thread setter([&] {
+      while (!provider->SetContext(User("orm")).ok()) std::this_thread::yield();
+    });
+    EXPECT_TRUE(provider->Init(User("orm")).ok());
+    setter.join();
+    EXPECT_EQ(server.request_count(), i);
+  }
+}
+
+// How many requests were made for the context that was asked for most.
+int MostForOneContext(const TestServer& server) {
+  std::map<std::string, int> counts;
+  int most = 0;
+  for (const Request& request : server.requests()) {
+    most = std::max(most, ++counts[request.Header("x-featurehub")]);
+  }
+  return most;
+}
+
+TEST(Polling, InitialisingWithAnotherContextNeverGivesTheFirstOnesValues) {
+  for (const bool failing : {false, true}) {
+    SCOPED_TRACE(failing ? "failing" : "slow");
+    std::atomic<bool> answer{false};
+    TestServer server([&](const Request& request, int, Reply& r) {
+      if (request.Header("x-featurehub") == "userkey=orm") {
+        if (failing) return r.Send(503);
+        while (!answer) r.Wait(5ms);
+      }
+      r.Send(200, WhoBody(request));
+    });
+    ProviderOptions options = PollingOptions(server, 0ms, kServerKey);
+    options.wait_for_ready = 500ms;
+    const auto provider = Make(options);
+    // There is no source to ask before the provider is registered.
+    EXPECT_FALSE(provider->SetContext(User("ling")).ok());
+    EXPECT_EQ(server.request_count(), 0);
+    ASSERT_TRUE(provider->Init(User("ling")).ok());
+    ASSERT_TRUE(provider->SetContext(User("ling")).ok());
+    (void)provider->Init(User("orm"));
+    for (int i = 0; i < 3; ++i) {
+      EXPECT_EQ(Read(*provider, "who", User("orm")), "always wonder");
+    }
+    answer = true;
+    if (!failing) {
+      EXPECT_TRUE(Eventually([&] {
+        return Read(*provider, "who", User("orm")) == "userkey=orm";
+      }));
+    }
+    EXPECT_EQ(Read(*provider, "who", User("ling")), "userkey=ling");
+  }
+}
+
+TEST(Polling, StartingAndChangingContextAtOnceIsOneRequestForEach) {
+  TestServer server([](const Request& request, int, Reply& r) {
+    r.Send(200, WhoBody(request));
+  });
+  for (int i = 0; i < 200; ++i) {
+    // Each try has its own contexts, so that they can be counted at the end.
+    const std::string ling = "ling" + std::to_string(i);
+    const std::string orm = "orm" + std::to_string(i);
+    const auto provider = Make(PollingOptions(server, 0ms, kServerKey));
+    std::thread setter([&] {
+      if (i % 2 == 0) std::this_thread::sleep_for(std::chrono::microseconds(i * 5));
+      while (!provider->SetContext(User(orm)).ok()) std::this_thread::yield();
+    });
+    EXPECT_TRUE(provider->Init(User(ling)).ok());
+    setter.join();
+    ASSERT_EQ(Read(*provider, "who", User(orm)), "userkey=" + orm);
+  }
+  EXPECT_EQ(MostForOneContext(server), 1);
+}
+
+TEST(Polling, QuickContextChangesAreOneRequestForEach) {
+  for (const bool at_once : {true, false}) {
+    SCOPED_TRACE(at_once ? "at once" : "one by one");
+    TestServer server([](const Request& request, int n, Reply& r) {
+      if (n > 1) r.Wait(20ms);
+      r.Send(200, WhoBody(request));
+    });
+    ProviderOptions options = PollingOptions(server, 0ms, kServerKey);
+    options.wait_for_ready = 5s;
+    const auto provider = Make(options);
+    ASSERT_TRUE(provider->Init(User("ling")).ok());
+    std::vector<std::thread> threads;
+    for (const std::string name : {"kwong", "fiona", "uni", "tofu", "orm"}) {
+      threads.emplace_back([&provider, name] {
+        EXPECT_TRUE(provider->SetContext(User(name)).ok());
+      });
+      if (!at_once) threads.back().join();
+    }
+    for (std::thread& thread : threads) {
+      if (thread.joinable()) thread.join();
+    }
+    EXPECT_EQ(server.request_count(), 6);
+    EXPECT_EQ(MostForOneContext(server), 1);
+  }
+}
+
+TEST(Polling, ContextsReplacedBeforeTheyAreAnswered) {
+  TestServer server([](const Request& request, int n, Reply& r) {
+    if (n > 1) r.Wait(150ms);
+    r.Send(200, WhoBody(request));
+  });
+  ProviderOptions options = PollingOptions(server, 0ms, kServerKey);
+  options.wait_for_ready = 100ms;
+  const auto provider = Make(options);
+  ASSERT_TRUE(provider->Init(User("ling")).ok());
+  for (const std::string name : {"kwong", "fiona", "uni", "tofu"}) {
+    EXPECT_FALSE(provider->SetContext(User(name)).ok());
+  }
+  EXPECT_TRUE(Eventually([&] {
+    return Read(*provider, "who", User("tofu")) == "userkey=tofu";
+  }));
+  EXPECT_EQ(server.request_count(), 5);
+  EXPECT_EQ(MostForOneContext(server), 1);
 }
 
 TEST(Polling, WaitsAreBounded) {

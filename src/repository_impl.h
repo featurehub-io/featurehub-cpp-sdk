@@ -1,8 +1,10 @@
 #ifndef FEATUREHUB_SRC_REPOSITORY_IMPL_H_
 #define FEATUREHUB_SRC_REPOSITORY_IMPL_H_
 
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cstdint>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -48,6 +50,12 @@ class FeatureRepository::Impl {
   bool WaitForFeatures(Clock::time_point deadline);
   // Ends every wait for good.
   void Close();
+
+  // How many of the source's polls have failed, and how many had when whoever
+  // is asking for the current context began to. One that failed since then is
+  // the answer: callers who wait for the same request share its failure.
+  std::atomic<uint64_t> failed_polls{0};
+  std::atomic<uint64_t> failed_polls_when_asked{0};
 
   Evaluation Evaluate(
       std::string_view key, const internal::Attributes& context,

@@ -46,6 +46,9 @@ class TestServer {
     // Waits, or returns early if the server is stopping.
     void Wait(milliseconds time);
     void Hang() { Wait(std::chrono::minutes(1)); }
+    // Sends nothing more until the client closes the connection. Returns false
+    // if the server stops first.
+    bool WaitForDrop();
 
    private:
     TestServer* server_;

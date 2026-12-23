@@ -253,7 +253,9 @@ class FeatureHubProvider::Core : public std::enable_shared_from_this<Core> {
   // Makes the session, and starts it. Null if there already is one.
   std::shared_ptr<Session> StartSession(const Attributes& context);
   void Listen(const std::shared_ptr<Session>& session);
-  absl::Status FinishInit(const std::shared_ptr<Session>& session);
+  // `arrived` is whether Init's wait ended with features.
+  absl::Status FinishInit(const std::shared_ptr<Session>& session,
+                          bool arrived);
   void OnReadiness(const std::shared_ptr<Session>& session, Readiness readiness);
   void OnConnectionEvent(const std::shared_ptr<Session>& session,
                          ConnectionEvent event);
@@ -370,6 +372,7 @@ FeatureHubProvider::Core::StartSession(const Attributes& context) {
 
   TransportTarget target = config_.target;
   target.repository = session->repository;
+  const uint64_t generation = repository.CurrentContext().generation;
   std::unique_ptr<Transport> transport;
   try {
     if (config_.options.transport_factory) {
@@ -392,7 +395,13 @@ FeatureHubProvider::Core::StartSession(const Attributes& context) {
     closed = session->phase == Session::Phase::kClosed;
     if (!closed) session->transport = std::move(transport);
   }
-  if (closed && transport != nullptr) transport->Close();
+  if (closed) {
+    if (transport != nullptr) transport->Close();
+  } else if (repository.CurrentContext().generation != generation) {
+    // Whoever changed it may have found no transport to tell.
+    AskTransport(*session,
+                 [](Transport& started) { started.ContextChanged(); });
+  }
   return session;
 }
 
@@ -446,20 +455,21 @@ absl::Status FeatureHubProvider::Core::Init(
   if (current == nullptr) current = StartSession(context);
   if (current == nullptr) current = session();
   if (current == nullptr) return absl::CancelledError("shut down");
-  current->repository->impl().WaitForFeatures(deadline);
-  return FinishInit(current);
+  const bool arrived = current->repository->impl().WaitForFeatures(deadline);
+  return FinishInit(current, arrived);
 }
 
 absl::Status FeatureHubProvider::Core::FinishInit(
-    const std::shared_ptr<Session>& session) {
+    const std::shared_ptr<Session>& session, bool arrived) {
   absl::Status status = absl::OkStatus();
   {
     const std::lock_guard<std::mutex> lock(mutex_);
     using Phase = Session::Phase;
     const FeatureRepository& repository = *session->repository;
     const Readiness readiness = repository.readiness();
+    // Readiness is Stale if the context has changed since they arrived.
     const bool usable =
-        readiness == Readiness::kReady ||
+        arrived || readiness == Readiness::kReady ||
         (readiness == Readiness::kStale && session->repository->impl().stopped());
     if (session->phase == Phase::kClosed) {
       status = absl::CancelledError("the provider was shut down");
@@ -592,10 +602,15 @@ absl::Status FeatureHubProvider::Core::SetContext(
   if (!context.ok()) return context.status();
   const Clock::time_point deadline =
       Clock::now() + config_.options.wait_for_ready;
+  FeatureRepository::Impl& repository = session->repository->impl();
+  const uint64_t failed_polls = repository.failed_polls;
   const std::unique_lock<std::timed_mutex> lock(session->context_mutex,
                                                 deadline);
-  if (lock.owns_lock() && HoldContext(*session, *context, deadline, true)) {
-    return absl::OkStatus();
+  if (lock.owns_lock()) {
+    repository.failed_polls_when_asked = failed_polls;
+    if (HoldContext(*session, *context, deadline, true)) {
+      return absl::OkStatus();
+    }
   }
   return absl::DeadlineExceededError(
       "the context's features have not arrived");

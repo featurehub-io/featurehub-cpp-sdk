@@ -317,6 +317,90 @@ TEST(Provider, ShuttingDownWhileWaiting) {
   EXPECT_LT(std::chrono::steady_clock::now() - start, 5s);
 }
 
+// The transport may already have asked for the features of the context before.
+TEST(Provider, AContextChangeWhileTheTransportStarts) {
+  FakeSource source;
+  ProviderOptions options = FakeOptions(source);
+  options.send_context = true;
+  options.wait_for_ready = 2s;
+  std::shared_ptr<FeatureHubProvider> provider;
+  std::thread setter;
+  source.on_start = [&](FakeSource& s) {
+    setter = std::thread(
+        [&] { EXPECT_TRUE(provider->SetContext(User("orm")).ok()); });
+    EXPECT_TRUE(Eventually([&] {
+      return s.repository->CurrentContext().header == "userkey=orm";
+    }));
+    std::this_thread::sleep_for(50ms);  // it has looked for the transport
+  };
+  source.on_context = [](FakeSource& s) {
+    s.repository->NotifyFeatures(
+        json::array({Feature("1", "kwong", 1, "STRING", "pastry")}));
+  };
+  provider = Make(options);
+  EXPECT_TRUE(provider->Init(User("ling")).ok());
+  setter.join();
+  EXPECT_EQ(source.context_changes, 1);
+}
+
+// Init has its features, but the context changes before it returns.
+TEST(Provider, AContextChangeWhileInitReturns) {
+  for (int i = 0; i < 100; ++i) {
+    FakeSource source;
+    ProviderOptions options = FakeOptions(source);
+    options.send_context = true;
+    options.wait_for_ready = 5s;
+    const json features =
+        json::array({Feature("1", "kwong", 1, "STRING", "pastry")});
+    std::atomic<bool> starting{true};
+    std::shared_ptr<FeatureHubProvider> provider;
+    std::thread setter;
+    source.on_start = [&](FakeSource& s) {
+      setter = std::thread([&] {
+        while (starting) std::this_thread::yield();
+        std::this_thread::sleep_for(1ms);  // Init is waiting
+        s.repository->NotifyFeatures(features);
+        EXPECT_TRUE(provider->SetContext(User("orm")).ok());
+      });
+      starting = false;
+    };
+    source.on_context = [&](FakeSource& s) {
+      std::this_thread::sleep_for(2ms);
+      s.repository->NotifyFeatures(features);
+    };
+    provider = Make(options);
+    EventLog log(*provider);
+    const absl::Status status = provider->Init(User("ling"));
+    setter.join();
+    ASSERT_TRUE(status.ok()) << status << ", try " << i;
+    ASSERT_EQ(log.events().at(0), "READY");
+  }
+}
+
+// The first context's features arrive, the context changes at once, and then
+// the source stops for good.
+TEST(Provider, StoppingAfterAContextChangeKeepsWhoseFeaturesAreHeld) {
+  FakeSource source;
+  ProviderOptions options = FakeOptions(source);
+  options.send_context = true;
+  source.on_start = [](FakeSource& s) {
+    s.repository->NotifyFeatures(
+        json::array({Feature("1", "who", 1, "STRING", "ling")}));
+  };
+  source.on_context = [](FakeSource& s) { s.repository->NotifyFailure("juad"); };
+  const auto provider = Make(options);
+  bool changed = false;
+  provider->AddEventListener([&](const ProviderEvent&) {
+    if (changed) return;
+    changed = true;
+    EXPECT_FALSE(provider->SetContext(User("orm")).ok());
+  });
+  ASSERT_TRUE(provider->Init(User("ling")).ok());
+  ASSERT_TRUE(changed);
+  EXPECT_EQ(Read(*provider, "who", User("orm")), "always wonder");
+  EXPECT_EQ(Read(*provider, "who", User("ling")), "ling");
+}
+
 TEST(Provider, ShuttingDownFromAListener) {
   TestServer server([](const Request&, int n, TestServer::Reply& r) {
     r.Send(200, Body(json::array({Feature("1", "kwong", n, "NUMBER", n)})));
@@ -377,6 +461,102 @@ TEST(Provider, ClosingEndsAWaitingRetry) {
     const int before = server.request_count();
     std::this_thread::sleep_for(300ms);
     EXPECT_EQ(server.request_count(), before);
+  }
+}
+
+// Edge may send nothing for minutes. Closing must not wait for it to.
+TEST(Provider, ClosingDoesNotWaitForAQuietServer) {
+  enum class Quiet { kNoAnswer, kAfterFeatures, kInsideAnEvent, kPoll };
+  for (const Quiet quiet : {Quiet::kNoAnswer, Quiet::kAfterFeatures,
+                            Quiet::kInsideAnEvent, Quiet::kPoll}) {
+    for (const bool destroy : {false, true}) {
+      SCOPED_TRACE(::testing::Message() << "quiet " << static_cast<int>(quiet)
+                                      << (destroy ? " destroyed" : " shut down"));
+      std::atomic<bool> waiting{false};
+      std::atomic<bool> dropped{false};
+      TestServer server([&](const Request&, int n, TestServer::Reply& r) {
+        const json features =
+            json::array({Feature("1", "kwong", 1, "STRING", "pastry")});
+        if (quiet == Quiet::kPoll && n == 1) return r.Send(200, Body(features));
+        if (quiet == Quiet::kAfterFeatures || quiet == Quiet::kInsideAnEvent) {
+          r.Stream();
+          r.Event("features", features.dump());
+          if (quiet == Quiet::kInsideAnEvent) r.Raw("event: feature\ndata: {");
+        }
+        waiting = true;
+        dropped = r.WaitForDrop();
+      });
+      ProviderOptions options = quiet == Quiet::kPoll
+                                    ? PollingOptions(server, 20ms)
+                                    : OptionsFor(server);
+      if (quiet == Quiet::kNoAnswer) options.wait_for_ready = 20ms;
+      // The reading thread's transport has a copy of this until it ends.
+      auto token = std::make_shared<int>(0);
+      const std::weak_ptr<int> in_use = token;
+      options.log = [token](LogLevel, std::string_view) {};
+      token.reset();
+      auto provider = Make(std::move(options));
+      options = ProviderOptions();
+      EXPECT_EQ(provider->Init(User("ling")).ok(), quiet != Quiet::kNoAnswer);
+      ASSERT_TRUE(Eventually([&] { return waiting.load(); }));
+      std::this_thread::sleep_for(50ms);  // it is blocked in its read
+
+      const auto start = std::chrono::steady_clock::now();
+      if (!destroy) EXPECT_TRUE(provider->Shutdown().ok());
+      if (destroy) provider.reset();
+      EXPECT_LT(std::chrono::steady_clock::now() - start, 1s);
+      EXPECT_TRUE(Eventually([&] { return dropped.load(); }));
+      provider.reset();
+      EXPECT_TRUE(in_use.expired());
+    }
+  }
+}
+
+TEST(Provider, ClosingAQuietStreamFromAListener) {
+  for (const bool destroy : {false, true}) {
+    SCOPED_TRACE(destroy ? "destroyed" : "shut down");
+    std::atomic<bool> ready{false};
+    std::atomic<bool> dropped{false};
+    TestServer server([&](const Request&, int, TestServer::Reply& r) {
+      r.Stream();
+      r.Event("features",
+              json::array({Feature("1", "kwong", 1, "STRING", "tofu")}).dump());
+      (void)Eventually([&] { return ready.load(); });
+      r.Event("feature", Feature("1", "kwong", 2, "STRING", "uni").dump());
+      dropped = r.WaitForDrop();
+    });
+    ProviderOptions options = OptionsFor(server);
+    auto token = std::make_shared<int>(0);
+    const std::weak_ptr<int> in_use = token;
+    options.log = [token](LogLevel, std::string_view) {};
+    token.reset();
+    auto provider = Make(std::move(options));
+    options = ProviderOptions();
+    std::atomic<int64_t> took_ms{-1};
+    std::atomic<bool> own_thread{false};
+    provider->AddEventListener([&, test = std::this_thread::get_id()](
+                                   const ProviderEvent& event) {
+      if (event.type != ProviderEventType::kConfigurationChanged) return;
+      own_thread = std::this_thread::get_id() != test;
+      const auto start = std::chrono::steady_clock::now();
+      if (destroy) {
+        provider.reset();  // the last reference
+      } else {
+        EXPECT_TRUE(provider->Shutdown().ok());
+      }
+      took_ms = std::chrono::duration_cast<milliseconds>(
+                    std::chrono::steady_clock::now() - start)
+                    .count();
+    });
+    ASSERT_TRUE(provider->Init(User("orm")).ok());
+    ready = true;
+    ASSERT_TRUE(Eventually([&] { return took_ms >= 0; }));
+    EXPECT_LT(took_ms, 1000);
+    EXPECT_TRUE(own_thread);
+    EXPECT_TRUE(Eventually([&] { return dropped.load(); }));
+    if (!destroy) provider.reset();
+    EXPECT_TRUE(Eventually([&] { return in_use.expired(); }));
+    EXPECT_EQ(server.request_count(), 1);
   }
 }
 
