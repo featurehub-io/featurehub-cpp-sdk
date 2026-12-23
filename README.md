@@ -388,6 +388,15 @@ ctest --test-dir build -j 8 --output-on-failure
 Add `-DFEATUREHUB_SANITIZE=address,undefined` or `-DFEATUREHUB_SANITIZE=thread`
 for the sanitizers. `bazel test //...` runs the same tests.
 
+CI builds on Linux only. Before pushing, run the same build in Docker, on the
+current Ubuntu LTS image:
+
+```shell
+scripts/linux-build.sh                     # GCC
+scripts/linux-build.sh address,undefined   # Clang, with these sanitizers
+scripts/linux-build.sh thread
+```
+
 The behaviour is specified in
 [featurehub-sdk-docs](https://github.com/featurehub-io/featurehub-sdk-docs).
 The files in `test/fixtures` are copies of its conformance suites, and must stay

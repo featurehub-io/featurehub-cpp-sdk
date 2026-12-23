@@ -10,38 +10,17 @@ permissions:
   contents: read
 
 jobs:
-  cmake:
+  # The same script builds for Linux locally.
+  linux:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - {os: ubuntu-latest, cxx: g++, sanitize: ""}
-          # GCC cannot compile Abseil with the undefined sanitizer.
-          - {os: ubuntu-latest, cxx: clang++, sanitize: "address,undefined"}
-          - {os: ubuntu-latest, cxx: clang++, sanitize: "thread"}
-          - {os: macos-latest, cxx: clang++, sanitize: ""}
-    runs-on: ${{ matrix.os }}
-    env:
-      CXX: ${{ matrix.cxx }}
+        sanitize: ["", "address,undefined", "thread"]
+    name: linux (${{ matrix.sanitize || 'no sanitizer' }})
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
-      - if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y libcurl4-openssl-dev libpcre2-dev
-      - if: runner.os == 'macOS'
-        run: brew install pcre2
-      - run: cmake -S . -B build -DFEATUREHUB_SANITIZE=${{ matrix.sanitize }}
-      - run: cmake --build build -j 4
-      # The stores' tests are skipped without servers.
-      - if: runner.os == 'Linux'
-        run: |
-          docker run -d -p 6379:6379 redis:7-alpine
-          docker run -d -p 11211:11211 memcached:1.6-alpine
-          for port in 6379 11211; do
-            timeout 30 bash -c "until echo > /dev/tcp/127.0.0.1/$port; do sleep 1; done"
-          done
-          echo "TEST_REDIS=127.0.0.1:6379" >> "$GITHUB_ENV"
-          echo "TEST_MEMCACHE=127.0.0.1:11211" >> "$GITHUB_ENV"
-      - run: ctest --test-dir build -j 4 --output-on-failure
+      - run: scripts/linux-build.sh ${{ matrix.sanitize }}
 
   todo-server:
     runs-on: ubuntu-latest
