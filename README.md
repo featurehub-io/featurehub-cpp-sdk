@@ -270,7 +270,10 @@ provider works without FeatureHub.
 A `FeatureStore` (`featurehub/store.h`) gives the provider features before it
 connects. A `transport_factory` (`featurehub/transport.h`) replaces the
 connection altogether: a `Transport` gives the features it receives to the
-`FeatureRepository`.
+`FeatureRepository`. If `send_context` is set, it should also give the
+`generation` of the context they were fetched for. Features or failures that
+arrive after the context has changed are then ignored. Otherwise they could give
+one user's features to another.
 
 ## Updating features
 

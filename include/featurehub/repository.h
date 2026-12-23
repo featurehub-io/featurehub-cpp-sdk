@@ -44,9 +44,15 @@ struct SourceContext {
 };
 
 // The features a provider resolves flags from. Transports and stores fill it
-// through the Notify methods, which can be called from any thread. The
-// `generation` argument is the SourceContext::generation the data was fetched
-// for: leave it out if the source is not sent the context.
+// through its methods that return a NotifyResult, which can be called from any
+// thread.
+//
+// Their `generation` argument is the SourceContext::generation of the request
+// or connection that a notification comes from. A transport that is sent the
+// context should always give it: anything that arrives once the context has
+// changed is then ignored, a failure included. Without it, a notification is
+// taken to be for the current context, and could give one user's features to
+// another. Leave it out if the source is not sent the context.
 class FeatureRepository {
  public:
   using ReadinessListener = std::function<void(Readiness)>;
@@ -73,11 +79,13 @@ class FeatureRepository {
       const nlohmann::json& feature,
       std::optional<uint64_t> generation = std::nullopt);
   // The connection was lost and is being re-established. Changes nothing.
-  void NotifyBye();
+  NotifyResult NotifyBye(std::optional<uint64_t> generation = std::nullopt);
   // The connection has failed for good; nothing more will be sent.
-  void NotifyFailure(std::string message);
+  NotifyResult NotifyFailure(std::string message,
+                             std::optional<uint64_t> generation = std::nullopt);
   // The environment is stale: after its last features, nothing more is sent.
-  void MarkEnvironmentStale();
+  NotifyResult MarkEnvironmentStale(
+      std::optional<uint64_t> generation = std::nullopt);
 
   Readiness readiness() const;
   bool connection_failed() const;

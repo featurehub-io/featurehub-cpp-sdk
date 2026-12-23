@@ -163,15 +163,22 @@ class PollingTransport::Worker {
       const Outcome outcome = Load(context, response, interval);
       if (status == 200) return outcome;
       // The environment is stale even if its last features cannot be used.
-      target_.repository->MarkEnvironmentStale();
-      return Outcome::kStopped;
+      return Stopped(
+          target_.repository->MarkEnvironmentStale(context.generation));
     }
     if (status >= 400 && status < 500) {
-      target_.repository->NotifyFailure(
-          absl::StrCat("FeatureHub rejected the API key (HTTP ", status, ")"));
-      return Outcome::kStopped;
+      return Stopped(target_.repository->NotifyFailure(
+          absl::StrCat("FeatureHub rejected the API key (HTTP ", status, ")"),
+          context.generation));
     }
     return Failed(absl::StrCat("polling failed: HTTP ", status));
+  }
+
+  // Unless it was for an earlier context: the new one's request finds out for
+  // itself.
+  static Outcome Stopped(NotifyResult result) {
+    return result == NotifyResult::kSuperseded ? Outcome::kSuperseded
+                                               : Outcome::kStopped;
   }
 
   Outcome Failed(const std::string& message) const {

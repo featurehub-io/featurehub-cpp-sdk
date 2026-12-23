@@ -66,11 +66,32 @@ TEST(Strategies, RegexVectors) {
            {R"(^a{,2}$)", "a{,2}", true},
            {R"(a(?<=a)?)", "a", false},
            {R"(a(?=b)?)", "a", true},
+           {R"(^\p{L}$)", "p{L}", true},
+           {R"(^\p{L}$)", "o", false},
+           {R"(^\pL$)", "pL", true},
+           {R"(^\p{2}$)", "pp", true},
+           {R"(^[\p{L}]$)", "L", true},
+           {R"(^[\p{L}]$)", "o", false},
+           {R"(^\P{L}$)", "P{L}", true},
+           {R"(^\P{L}$)", "1", false},
+           {R"(^\k$)", "k", true},
+           {R"(^\k<a>$)", "k<a>", true},
        }) {
     EXPECT_EQ(Matches("STRING", "REGEX", json::array({c.pattern}), S(c.supplied)),
               c.result)
         << c.pattern;
   }
+}
+
+// unicode_vectors: a composed é is not an e and an accent.
+TEST(Strategies, UnicodeVectors) {
+  const char* const composed = "\xC3\xA9";
+  const std::string decomposed = "e\xCC\x81";
+  EXPECT_FALSE(Matches("STRING", "EQUALS", {composed}, decomposed));
+  EXPECT_TRUE(Matches("STRING", "NOT_EQUALS", {composed}, decomposed));
+  EXPECT_FALSE(Matches("STRING", "ENDS_WITH", {composed}, "caf" + decomposed));
+  EXPECT_TRUE(Matches("STRING", "STARTS_WITH", {"e"}, decomposed));
+  EXPECT_TRUE(Matches("STRING", "INCLUDES", {"\xCC\x81"}, decomposed));
 }
 
 TEST(Strategies, DatesThatDoNotExist) {

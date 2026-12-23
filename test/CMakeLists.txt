@@ -2,6 +2,7 @@ include(GoogleTest)
 
 add_executable(featurehub_test
   config_test.cc
+  context_change_test.cc
   context_test.cc
   feature_updater_test.cc
   golden_fixture_test.cc
