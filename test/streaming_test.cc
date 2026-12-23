@@ -43,7 +43,7 @@ TEST(Streaming, FollowsEvents) {
   ASSERT_TRUE(provider->Init(User("orm")).ok());
   EXPECT_EQ(Read(*provider, "kwong", User("orm")), "pastry");
   ASSERT_TRUE(Eventually([&] { return log.events().size() == 4; }));
-  EXPECT_THAT(log.events(), ElementsAre("READY", "CHANGED ling",
+  EXPECT_THAT(log.AtLeast(4), ElementsAre("READY", "CHANGED ling",
                                         "CHANGED kwong", "CHANGED ling"));
   EXPECT_EQ(Read(*provider, "kwong", User("orm")), "juad");
   const auto requests = server.requests();
@@ -53,6 +53,37 @@ TEST(Streaming, FollowsEvents) {
   EXPECT_EQ(requests[0].Header("x-gateway"), "omu");
   EXPECT_FALSE(requests[0].Has("last-event-id"));
   EXPECT_FALSE(requests[0].Has("x-featurehub"));
+}
+
+TEST(Streaming, AnEdgeUrlWithAQuery) {
+  TestServer server([](const Request&, int, Reply& r) {
+    r.Stream();
+    r.Event("features", Features(1, "pastry"));
+    r.Hang();
+  });
+  for (const char* const path : {"/edge?", "/edge/?"}) {
+    ProviderOptions options = OptionsFor(server);
+    options.edge_url += std::string(path) + "tenant=omu%26co&contextSha=x&b=tofu";
+    ASSERT_TRUE(Make(options)->Init(User("ling")).ok());
+    EXPECT_EQ(server.requests().back().target,
+              "/edge/features/default/isaan/ling*orm?tenant=omu%26co&b=tofu&"
+              "contextSha=0&sdk_version=2");
+  }
+  EXPECT_EQ(server.request_count(), 2);
+}
+
+TEST(Streaming, TheEdgeUrlsEscapesAreSentAsTheyAre) {
+  TestServer server([](const Request&, int, Reply& r) {
+    r.Stream();
+    r.Event("features", Features(1, "pastry"));
+    r.Hang();
+  });
+  ProviderOptions options = OptionsFor(server);
+  options.edge_url += std::string("/edge/?") + kEscapes;
+  ASSERT_TRUE(Make(options)->Init(User("ling")).ok());
+  EXPECT_EQ(server.requests().at(0).target,
+            std::string("/edge/features/default/isaan/ling*orm?") + kEscapes +
+                "&contextSha=0&sdk_version=2");
 }
 
 TEST(Streaming, QuietConnectionsAreNotFailures) {
@@ -69,7 +100,7 @@ TEST(Streaming, QuietConnectionsAreNotFailures) {
   EventLog log(*provider);
   ASSERT_TRUE(provider->Init(User("orm")).ok());
   ASSERT_TRUE(Eventually([&] { return server.request_count() >= 6; }));
-  EXPECT_THAT(log.events(), ElementsAre("READY"));
+  EXPECT_THAT(log.AtLeast(1), ElementsAre("READY"));
   EXPECT_EQ(Read(*provider, "kwong", User("orm")), "pastry");
   const auto requests = server.requests();
   EXPECT_FALSE(requests[0].Has("last-event-id"));
@@ -194,7 +225,7 @@ TEST(Streaming, Statuses) {
     const auto provider = Make(OptionsFor(server));
     EventLog log(*provider);
     EXPECT_FALSE(provider->Init(User("orm")).ok());
-    EXPECT_THAT(log.events(), ElementsAre("ERROR PROVIDER_FATAL"));
+    EXPECT_THAT(log.AtLeast(1), ElementsAre("ERROR PROVIDER_FATAL"));
     EXPECT_EQ(server.request_count(), 1);
   }
   for (const int status : {302, 500, 503}) {
@@ -246,7 +277,7 @@ TEST(Streaming, AStaleEnvironment) {
     ASSERT_TRUE(provider->Init(User("orm")).ok());
     ASSERT_TRUE(Eventually([&] { return log.events().size() == 2; }));
     std::this_thread::sleep_for(150ms);
-    EXPECT_THAT(log.events(), ElementsAre("READY", "STALE"));
+    EXPECT_THAT(log.AtLeast(2), ElementsAre("READY", "STALE"));
     EXPECT_TRUE(provider->environment_stale());
     EXPECT_EQ(server.request_count(), 1);
     EXPECT_EQ(Read(*provider, "kwong", User("orm")), "pastry");

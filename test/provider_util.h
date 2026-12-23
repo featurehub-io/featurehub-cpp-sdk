@@ -88,6 +88,12 @@ class EventLog {
     const std::lock_guard<std::mutex> lock(state_->mutex);
     return state_->events;
   }
+  // The events, once there are `count`: a change can be seen a moment before
+  // its event is.
+  std::vector<std::string> AtLeast(size_t count) const {
+    Eventually([this, count] { return events().size() >= count; });
+    return events();
+  }
 
  private:
   struct State {

@@ -43,6 +43,30 @@ TEST(Polling, Request) {
   EXPECT_EQ(Read(*provider, "kwong", User("ling")), "pastry");
 }
 
+// The Edge URL's own query comes first, whether or not a "/" is before it.
+TEST(Polling, AnEdgeUrlWithAQuery) {
+  TestServer server([](const Request&, int, Reply& r) { r.Send(200, kPastry); });
+  for (const char* const path : {"/edge?", "/edge/?"}) {
+    ProviderOptions options = PollingOptions(server, 0ms);
+    options.edge_url += std::string(path) + "tenant=omu%26co&sdk_version=1&b=tofu";
+    ASSERT_TRUE(Make(options)->Init(User("ling")).ok());
+    EXPECT_EQ(server.requests().back().target,
+              "/edge/features?tenant=omu%26co&b=tofu&"
+              "apiKey=default%2Fisaan%2Fling*orm&contextSha=0&sdk_version=2");
+  }
+  EXPECT_EQ(server.request_count(), 2);
+}
+
+TEST(Polling, TheEdgeUrlsEscapesAreSentAsTheyAre) {
+  TestServer server([](const Request&, int, Reply& r) { r.Send(200, kPastry); });
+  ProviderOptions options = PollingOptions(server, 0ms);
+  options.edge_url += std::string("/edge/?") + kEscapes;
+  ASSERT_TRUE(Make(options)->Init(User("ling")).ok());
+  EXPECT_EQ(server.requests().at(0).target,
+            std::string("/edge/features?") + kEscapes +
+                "&apiKey=default%2Fisaan%2Fling*orm&contextSha=0&sdk_version=2");
+}
+
 TEST(Polling, EveryIntervalFromTheEndOfEachPoll) {
   TestServer server([](const Request&, int, Reply& r) {
     r.Wait(300ms);
@@ -121,7 +145,7 @@ TEST(Polling, PassiveRecoversFromAFailedStart) {
     EXPECT_LE(server.request_count(), 2);  // at most once an interval
     EXPECT_TRUE(Eventually(
         [&] { return Read(*provider, "kwong", User("ling")) == "pastry"; }));
-    EXPECT_EQ(log.events(),
+    EXPECT_EQ(log.AtLeast(2),
               (std::vector<std::string>{"ERROR GENERAL", "READY"}));
     EXPECT_EQ(server.request_count(), 3);
   }
@@ -134,8 +158,8 @@ TEST(Polling, PassiveRecoversFromAFailedContextChange) {
                                           request.Header("x-featurehub"))})));
   });
   ProviderOptions options =
-      PollingOptions(server, 300ms, kServerKey, ConnectMode::kPassivePolling);
-  options.wait_for_ready = 100ms;
+      PollingOptions(server, 1s, kServerKey, ConnectMode::kPassivePolling);
+  options.wait_for_ready = 500ms;
   const auto provider = Make(options);
   ASSERT_TRUE(provider->Init(User("ling")).ok());
   EXPECT_FALSE(provider->SetContext(User("orm")).ok());
@@ -195,7 +219,7 @@ TEST(Polling, ABodyThatIsNotFeatureHubsChangesNothing) {
   ASSERT_TRUE(provider->Init(User("ling")).ok());
   ASSERT_TRUE(Eventually([&] { return server.request_count() > 7; }));
   EXPECT_EQ(Read(*provider, "kwong", User("x")), "pastry");
-  EXPECT_THAT(log.events(), ElementsAre("READY"));
+  EXPECT_THAT(log.AtLeast(1), ElementsAre("READY"));
 }
 
 TEST(Polling, TheServersInterval) {
@@ -236,7 +260,7 @@ TEST(Polling, RejectedBeforeFeatures) {
     const auto provider = Make(PollingOptions(server, 10ms));
     EventLog log(*provider);
     EXPECT_FALSE(provider->Init(User("ling")).ok());
-    EXPECT_THAT(log.events(), ElementsAre("ERROR PROVIDER_FATAL"));
+    EXPECT_THAT(log.AtLeast(1), ElementsAre("ERROR PROVIDER_FATAL"));
     EXPECT_TRUE(provider->connection_failed());
     const auto details = *provider->GetStringEvaluation("kwong", "d", User("x"));
     EXPECT_EQ(details->GetErrorCode(), openfeature::ErrorCode::kProviderFatal);
@@ -256,7 +280,7 @@ TEST(Polling, RejectedAfterFeatures) {
   ASSERT_TRUE(provider->Init(User("ling")).ok());
   ASSERT_TRUE(Eventually([&] { return log.events().size() == 2; }));
   std::this_thread::sleep_for(100ms);
-  EXPECT_THAT(log.events(), ElementsAre("READY", "STALE"));
+  EXPECT_THAT(log.AtLeast(2), ElementsAre("READY", "STALE"));
   EXPECT_EQ(server.request_count(), 3);
   EXPECT_EQ(Read(*provider, "kwong", User("x")), "pastry");
 }
@@ -268,7 +292,7 @@ TEST(Polling, AStaleEnvironment) {
   EventLog log(*provider);
   ASSERT_TRUE(provider->Init(User("ling")).ok());
   std::this_thread::sleep_for(100ms);
-  EXPECT_THAT(log.events(), ElementsAre("READY", "STALE"));
+  EXPECT_THAT(log.AtLeast(2), ElementsAre("READY", "STALE"));
   EXPECT_TRUE(provider->environment_stale());
   EXPECT_FALSE(provider->connection_failed());
   EXPECT_EQ(server.request_count(), 1);
@@ -296,7 +320,7 @@ TEST(Polling, ServerEvaluatedContexts) {
     EXPECT_THAT(request.target, Not(HasSubstr("contextSha=0&")));
   }
   EXPECT_NE(requests[0].target, requests[1].target);
-  EXPECT_THAT(log.events(), ElementsAre("READY"));
+  EXPECT_THAT(log.AtLeast(1), ElementsAre("READY"));
 }
 
 TEST(Polling, EachContextGetsItsOwnValuesUnderContention) {
@@ -387,7 +411,7 @@ TEST(Polling, AfterStoppingOnlyTheHeldContextResolves) {
   }
   EXPECT_LT(std::chrono::steady_clock::now() - start, 5s);  // no waiting
   EXPECT_EQ(server.request_count(), 2);
-  EXPECT_THAT(log.events(), ElementsAre("READY", "STALE"));
+  EXPECT_THAT(log.AtLeast(2), ElementsAre("READY", "STALE"));
 }
 
 TEST(Polling, AskingForAContextAgain) {
@@ -417,13 +441,17 @@ TEST(Polling, OneContextAskedForByManyThreadsIsOneRequest) {
     for (const bool failing : {false, true}) {
       SCOPED_TRACE((starting ? "starting" : "started") +
                    std::string(failing ? ", failing" : ""));
+      std::atomic<int> asking{0};
       TestServer server([&](const Request& request, int n, Reply& r) {
         if (!starting && n == 1) return r.Send(200, WhoBody(request));
-        r.Wait(starting ? 0ms : 60ms);
+        if (!starting) {  // answers once every thread has asked
+          Eventually([&asking] { return asking == 20; });
+          r.Wait(100ms);
+        }
         failing ? r.Send(503) : r.Send(200, WhoBody(request));
       });
       ProviderOptions options = PollingOptions(server, 0ms, kServerKey);
-      options.wait_for_ready = 300ms;
+      options.wait_for_ready = 1s;
       const auto provider = Make(options);
       if (!starting) ASSERT_TRUE(provider->Init(User("ling")).ok());
       std::vector<std::thread> threads;
@@ -432,6 +460,7 @@ TEST(Polling, OneContextAskedForByManyThreadsIsOneRequest) {
         threads.emplace_back([&, i] {
           // Some join while the request is in flight.
           std::this_thread::sleep_for(milliseconds(starting ? 0 : i));
+          ++asking;
           const bool ok = starting ? provider->Init(User("orm")).ok()
                                    : provider->SetContext(User("orm")).ok();
           if (ok) ++succeeded;
@@ -555,11 +584,11 @@ TEST(Polling, QuickContextChangesAreOneRequestForEach) {
 
 TEST(Polling, ContextsReplacedBeforeTheyAreAnswered) {
   TestServer server([](const Request& request, int n, Reply& r) {
-    if (n > 1) r.Wait(150ms);
+    if (n > 1) r.Wait(750ms);
     r.Send(200, WhoBody(request));
   });
   ProviderOptions options = PollingOptions(server, 0ms, kServerKey);
-  options.wait_for_ready = 100ms;
+  options.wait_for_ready = 500ms;
   const auto provider = Make(options);
   ASSERT_TRUE(provider->Init(User("ling")).ok());
   for (const std::string name : {"kwong", "fiona", "uni", "tofu"}) {
@@ -582,7 +611,7 @@ TEST(Polling, WaitsAreBounded) {
   auto start = std::chrono::steady_clock::now();
   EXPECT_FALSE(provider->Init(User("ling")).ok());
   EXPECT_LT(std::chrono::steady_clock::now() - start, 1s);
-  EXPECT_THAT(log.events(), ElementsAre("ERROR GENERAL"));
+  EXPECT_THAT(log.AtLeast(1), ElementsAre("ERROR GENERAL"));
   start = std::chrono::steady_clock::now();
   ASSERT_TRUE(provider->Shutdown().ok());
   EXPECT_LT(std::chrono::steady_clock::now() - start, 1s);

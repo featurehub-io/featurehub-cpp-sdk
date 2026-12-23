@@ -16,6 +16,7 @@ cc_test(
         "//:openfeature",
         "@abseil-cpp//absl/strings",
         "@abseil-cpp//absl/time",
+        "@curl",
         "@googletest//:gtest_main",
         "@nlohmann_json//:json",
         "@openfeature_cpp_sdk//openfeature:openfeature_api",

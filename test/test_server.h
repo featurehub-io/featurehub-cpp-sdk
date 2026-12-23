@@ -96,6 +96,10 @@ inline std::string Body(const nlohmann::json& features) {
       .dump();
 }
 
+// featurehub-protocol.yaml request-urls.escapes: an Edge URL's query that HTTP
+// libraries rewrite, and that must be sent as it is.
+constexpr char kEscapes[] = "t=%7e%7E%41%2d%e0+x%20&flag&t=2";
+
 }  // namespace featurehub::testing
 
 #endif  // FEATUREHUB_TEST_TEST_SERVER_H_

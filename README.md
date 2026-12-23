@@ -324,5 +324,5 @@ for the sanitizers. `bazel test //...` runs the same tests.
 
 The behaviour is specified in
 [featurehub-sdk-docs](https://github.com/featurehub-io/featurehub-sdk-docs).
-`test/fixtures/typescript_golden.json` is a copy of its conformance suite, and
-must stay identical to it.
+The files in `test/fixtures` are copies of its conformance suites, and must stay
+identical to them.

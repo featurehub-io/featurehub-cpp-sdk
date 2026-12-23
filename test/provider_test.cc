@@ -242,6 +242,43 @@ TEST_F(ResolutionTest, AnInvalidContext) {
   EXPECT_EQ(details.GetErrorCode(), ErrorCode::kInvalidContext);
 }
 
+// Only an absent attribute is taken to be the current time.
+TEST(Provider, AnEmptyListIsNotTheCurrentTime) {
+  json features = json::array();
+  for (const char* const type : {"DATE", "DATETIME"}) {
+    json feature = Feature(type, type, 1, "STRING", "keep silent");
+    feature["strategies"] = {
+        {{"id", "s"},
+         {"value", "mango"},
+         {"attributes",
+          {{{"conditional", "GREATER"},
+            {"fieldName", "fwend"},
+            {"type", type},
+            {"values", {type == std::string("DATE") ? "2002-05-27"
+                                                    : "2002-05-27T00:00:00Z"}}}}}}};
+    features.push_back(feature);
+  }
+  TestServer server([&](const Request&, int, TestServer::Reply& r) {
+    r.Send(200, Body(features));
+  });
+  const auto provider = Make(PollingOptions(server, 0ms));
+  ASSERT_TRUE(provider->Init(User("orm")).ok());
+  const std::vector<std::any> empty_lists = {
+      std::vector<std::string>{}, std::vector<std::any>{},
+      std::vector<std::any>{std::any()}, std::vector<openfeature::Value>{},
+      openfeature::Value(std::vector<openfeature::Value>{})};
+  for (const char* const type : {"DATE", "DATETIME"}) {
+    EXPECT_EQ(Read(*provider, type, User("orm")), "mango");
+    for (size_t i = 0; i < empty_lists.size(); ++i) {
+      const auto context = openfeature::EvaluationContext::Builder()
+                               .WithTargetingKey("orm")
+                               .WithAttribute("fwend", empty_lists[i])
+                               .Build();
+      EXPECT_EQ(Read(*provider, type, context), "keep silent") << type << i;
+    }
+  }
+}
+
 TEST(Provider, LateFeatures) {
   FakeSource source;
   const auto provider = Make(FakeOptions(source));
@@ -250,14 +287,14 @@ TEST(Provider, LateFeatures) {
             ErrorCode::kProviderNotReady);
   auto& api = OpenFeatureAPI::GetInstance();
   api.SetProviderAndWait(provider);
-  EXPECT_THAT(log.events(), ElementsAre("ERROR GENERAL"));
+  EXPECT_THAT(log.AtLeast(1), ElementsAre("ERROR GENERAL"));
   EXPECT_FALSE(provider->IsReady());
   const auto client = api.GetClient();
   EXPECT_EQ(client->GetStringDetails("kwong", "d").GetErrorCode(),
             ErrorCode::kProviderNotReady);
   // OpenFeature still asks the provider, though it keeps the ERROR status.
   source.repository->NotifyFeatures(json::array({Feature("1", "kwong", 1, "STRING", "pastry")}));
-  EXPECT_THAT(log.events(), ElementsAre("ERROR GENERAL", "READY"));
+  EXPECT_THAT(log.AtLeast(2), ElementsAre("ERROR GENERAL", "READY"));
   EXPECT_TRUE(provider->IsReady());
   EXPECT_EQ(client->GetStringValue("kwong", "d"), "pastry");
   api.Shutdown();
@@ -587,7 +624,7 @@ TEST(Provider, ReportsChangesWithoutANewVersion) {
           source.repository->NotifyFeature(pastry(change));
         }
       }
-      EXPECT_THAT(log.events(), ElementsAre("READY", "CHANGED kwong"));
+      EXPECT_THAT(log.AtLeast(2), ElementsAre("READY", "CHANGED kwong"));
     }
   }
 }
@@ -607,7 +644,7 @@ TEST(Provider, DoesNotReportAnotherContextsValues) {
   EventLog log(*provider);
   ASSERT_TRUE(provider->Init(User("ling")).ok());
   EXPECT_EQ(Read(*provider, "who", User("orm")), "userkey=orm");
-  EXPECT_THAT(log.events(), ElementsAre("READY"));
+  EXPECT_THAT(log.AtLeast(1), ElementsAre("READY"));
 }
 
 TEST(Provider, ATransportThatThrows) {
@@ -669,7 +706,7 @@ TEST(Provider, CustomTransport) {
   EXPECT_EQ(Read(*provider, "who", User("orm")), "pushed");
   source.repository->NotifyBye();
   EXPECT_EQ(Read(*provider, "who", User("orm")), "pushed");
-  EXPECT_THAT(log.events(), ElementsAre("READY", "CHANGED who"));
+  EXPECT_THAT(log.AtLeast(2), ElementsAre("READY", "CHANGED who"));
 }
 
 TEST(Provider, StoresComeBeforeTheConnection) {
@@ -700,7 +737,7 @@ TEST(Provider, StoresComeBeforeTheConnection) {
   ASSERT_TRUE(Eventually(
       [&] { return Read(*provider, "kwong", User("ling")) == "pastry"; }));
   EXPECT_EQ(Read(*provider, "only-stored", User("ling")), "always wonder");
-  EXPECT_THAT(log.events(), ElementsAre("READY", "CHANGED kwong only-stored"));
+  EXPECT_THAT(log.AtLeast(2), ElementsAre("READY", "CHANGED kwong only-stored"));
 }
 
 TEST(Provider, AskingAgainWhenOnlyAStoreHasAnswered) {
@@ -744,7 +781,7 @@ TEST(Provider, ConnectionEventListeners) {
   provider->AddConnectionEventListener([&](auto e) { late.push_back(e); });
   EXPECT_THAT(early, ElementsAre(ConnectionEvent::kEnvironmentStale));
   EXPECT_THAT(late, ElementsAre(ConnectionEvent::kEnvironmentStale));
-  EXPECT_THAT(log.events(), ElementsAre("READY", "STALE"));
+  EXPECT_THAT(log.AtLeast(2), ElementsAre("READY", "STALE"));
 }
 
 }  // namespace
