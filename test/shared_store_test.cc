@@ -38,6 +38,7 @@ struct FakeServer {
   int token = 0;
   bool down = false;
   bool too_large = false;
+  bool writes_fail = false;
   int reads = 0;
   int write_attempts = 0;
   int writes = 0;
@@ -51,6 +52,10 @@ struct FakeServer {
     const std::lock_guard<std::mutex> lock(mutex);
     item = std::move(text);
     ++token;
+  }
+  void SetWritesFail(bool fail) {
+    const std::lock_guard<std::mutex> lock(mutex);
+    writes_fail = fail;
   }
   void SetDown(bool is_down) {
     const std::lock_guard<std::mutex> lock(mutex);
@@ -101,7 +106,9 @@ class FakeBackend : public SharedBackend {
     if (server_->before_write) server_->before_write();
     const std::lock_guard<std::mutex> lock(server_->mutex);
     ++server_->write_attempts;
-    if (server_->down) return absl::UnavailableError("down");
+    if (server_->down || server_->writes_fail) {
+      return absl::UnavailableError("down");
+    }
     if (server_->too_large) return Written::kTooLarge;
     if (server_->token != token_) return Written::kConflict;
     server_->item = features;
@@ -630,6 +637,97 @@ TEST_F(SharedStoreTest, AnOlderSetKeepsWhatIsNewer) {
       EXPECT_EQ(process.Held(), expected);
     }
   }
+}
+
+// Conformance redis-first-set-after-singles and memcache-first-set-after-singles.
+TEST_F(SharedStoreTest, TheFirstSetKeepsNewerSingleFeatures) {
+  Process process(&server_, false, 60s);
+  process.repository->NotifyFeature(F("ling:5"));
+  process.repository->NotifyFeature(F("orm:1"));
+  process.repository->NotifyFeature(F("uni:3"));
+  process.repository->NotifyDeleteFeature(F("uni:3"));
+  // One read to start with, and two for each: to write it, and then to load.
+  ASSERT_TRUE(
+      Eventually([&] { return server_.Get(&FakeServer::reads) == 9; }));
+  EXPECT_EQ(server_.Get(&FakeServer::write_attempts), 0);
+  // Another process has stored orm, which the set leaves out.
+  server_.Set({"ling:1", "orm:1", "tofu:1"});
+  process.repository->NotifyFeatures(Fs({"ling:1", "uni:1"}));
+  const Set expected{"ling:5", "uni:1", "tofu:1"};
+  EXPECT_TRUE(Eventually([&] { return server_.Held() == expected; }));
+  EXPECT_EQ(process.Held(), (Set{"ling:5", "uni:1"}));
+}
+
+// Conformance store-first-write-given-up.
+TEST_F(SharedStoreTest, AFirstWriteThatWasGivenUpIsTriedAgain) {
+  for (const bool while_attaching : {false, true}) {
+    SCOPED_TRACE(while_attaching);
+    FakeServer server;
+    server.Set({"ling:1", "gone:1"});
+    server.SetWritesFail(true);
+    Process process(&server, false, 20ms, false);
+    std::atomic<bool> gone_seen{false};
+    process.repository->AddFeaturesChangedListener([&](const auto& keys) {
+      if (std::count(keys.begin(), keys.end(), "gone") > 0) gone_seen = true;
+    });
+    std::atomic<bool> sent{false};
+    if (while_attaching) {
+      server.after_read = [&] {
+        if (!sent.exchange(true)) {
+          process.repository->NotifyFeatures(Fs({"ling:2", "orm:1"}));
+        }
+      };
+    } else {
+      server.SetDown(true);
+    }
+    ASSERT_TRUE(process.store.Attach(process.target).ok());
+    if (!while_attaching) {
+      process.repository->NotifyFeatures(Fs({"ling:2", "orm:1"}));
+      server.SetDown(false);
+    }
+    ASSERT_TRUE(Eventually([&] { return process.GivenUp() >= 3; }));
+    EXPECT_EQ(server.Held(), (Set{"ling:1", "gone:1"}));
+    EXPECT_EQ(process.Held(), (Set{"ling:2", "orm:1"}));
+    // What FeatureHub sends meanwhile is part of it.
+    process.repository->NotifyFeature(F("orm:2"));
+    process.repository->NotifyFeature(F("uni:1"));
+    process.repository->NotifyDeleteFeature(F("uni:1"));
+    server.Set({"ling:1", "gone:1", "tofu:1"});
+    const size_t given_up = process.GivenUp();
+    ASSERT_TRUE(Eventually([&] { return process.GivenUp() >= given_up + 5; }));
+    EXPECT_EQ(process.Held(), (Set{"ling:2", "orm:2"}));
+    server.SetWritesFail(false);
+    const Set expected{"ling:2", "orm:2", "tofu:1"};
+    EXPECT_TRUE(Eventually([&] { return server.Held() == expected; }));
+    EXPECT_TRUE(Eventually([&] { return process.Held() == expected; }));
+    EXPECT_FALSE(gone_seen);
+
+    // From then on a refresh only reads.
+    const int writes = server.Get(&FakeServer::writes);
+    server.SetText(std::nullopt);
+    const int reads = server.Get(&FakeServer::reads);
+    EXPECT_TRUE(
+        Eventually([&] { return server.Get(&FakeServer::reads) >= reads + 3; }));
+    EXPECT_EQ(server.Get(&FakeServer::writes), writes);
+    EXPECT_EQ(server.Held(), Set{"none"});
+  }
+}
+
+TEST_F(SharedStoreTest, AFirstWriteThatIsTooLargeWaitsForAChange) {
+  server_.Set({"ling:1", "gone:1"});
+  server_.SetDown(true);
+  Process process(&server_);
+  process.repository->NotifyFeatures(Fs({"ling:2"}));
+  server_.too_large = true;
+  server_.SetDown(false);
+  ASSERT_TRUE(Eventually([&] { return process.GivenUp() == 1; }));
+  Settle();
+  EXPECT_EQ(server_.Get(&FakeServer::write_attempts), 1);
+  EXPECT_EQ(process.Held(), Set{"ling:2"});
+  server_.too_large = false;
+  process.repository->NotifyFeature(F("orm:1"));
+  EXPECT_TRUE(
+      Eventually([&] { return server_.Held() == Set{"ling:2", "orm:1"}; }));
 }
 
 TEST_F(SharedStoreTest, SeveralProcessesAtOnce) {

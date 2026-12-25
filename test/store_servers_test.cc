@@ -6,6 +6,8 @@
 #include <unistd.h>
 
 #include <cstdlib>
+#include <functional>
+#include <thread>
 
 #include "featurehub/memcache_store.h"
 #include "featurehub/redis_store.h"
@@ -240,30 +242,27 @@ TEST(RedisStore, OutOfReach) {
   EXPECT_EQ(Read(*provider, "kwong", User("ling")), "pastry");
 }
 
-// An old Redis repeats a command it does not know, the password included.
-TEST(RedisStore, ErrorsDoNotRepeatThePassword) {
+// What a store logs when its server answers everything with `answer`.
+std::string LoggedWith(
+    const std::string& answer,
+    const std::function<std::shared_ptr<FeatureStore>(int port)>& make) {
   const int listener = ::socket(AF_INET, SOCK_STREAM, 0);
   sockaddr_in address{};
   address.sin_family = AF_INET;
   address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
   socklen_t length = sizeof(address);
-  ASSERT_EQ(::bind(listener, reinterpret_cast<sockaddr*>(&address), length), 0);
-  ASSERT_EQ(::listen(listener, 1), 0);
+  EXPECT_EQ(::bind(listener, reinterpret_cast<sockaddr*>(&address), length), 0);
+  EXPECT_EQ(::listen(listener, 1), 0);
   ::getsockname(listener, reinterpret_cast<sockaddr*>(&address), &length);
-  std::thread redis_server([listener] {
+  std::thread server([listener, answer] {
     const int client = ::accept(listener, nullptr, nullptr);
     char buffer[1024];
     (void)::recv(client, buffer, sizeof(buffer), 0);
-    const std::string error = "-ERR unknown command 'AUTH pastry-password'\r\n";
-    (void)::send(client, error.data(), error.size(), 0);
+    (void)::send(client, answer.data(), answer.size(), 0);
     ::close(client);
   });
   std::mutex mutex;
   std::string text;
-  RedisStoreOptions redis;
-  redis.host = "127.0.0.1";
-  redis.port = ntohs(address.sin_port);
-  redis.password = "pastry-password";
   FeatureStoreTarget target;
   target.repository = std::make_shared<FeatureRepository>();
   target.api_key = kClientKey;
@@ -273,13 +272,62 @@ TEST(RedisStore, ErrorsDoNotRepeatThePassword) {
     const std::lock_guard<std::mutex> lock(mutex);
     text += message;
   };
-  const auto store = *RedisFeatureStore::Create(redis);
+  const auto store = make(ntohs(address.sin_port));
+  EXPECT_TRUE(store->Attach(target).ok());
+  store->Close();
+  server.join();
+  ::close(listener);
+  return text;
+}
+
+// Conformance errors-in-logs. An old Redis repeats a command it does not know,
+// the password included.
+TEST(RedisStore, ErrorsDoNotRepeatThePassword) {
+  const std::string log = LoggedWith(
+      "-ERR unknown command `AUTH`, with args beginning with: `ling`, "
+      "`always-wonder`\r\n",
+      [](int port) {
+        RedisStoreOptions options;
+        options.host = "127.0.0.1";
+        options.port = port;
+        options.password = "always-wonder";
+        return *RedisFeatureStore::Create(options);
+      });
+  EXPECT_THAT(log, ::testing::HasSubstr("ERR"));
+  EXPECT_THAT(log, ::testing::Not(::testing::HasSubstr("always-wonder")));
+  EXPECT_THAT(log, ::testing::Not(::testing::HasSubstr("AUTH")));
+}
+
+TEST(MemcacheStore, ErrorsDoNotRepeatTheKeyOrAddress) {
+  const std::string log = LoggedWith(
+      "SERVER_ERROR out of memory storing featurehub_isaan\r\n", [](int port) {
+        MemcacheStoreOptions options;
+        options.host = "127.0.0.1";
+        options.port = port;
+        return *MemcacheFeatureStore::Create(options);
+      });
+  EXPECT_THAT(log, ::testing::HasSubstr("SERVER_ERROR"));
+  EXPECT_THAT(log, ::testing::Not(::testing::HasSubstr("featurehub_isaan")));
+
+  MemcacheStoreOptions options;
+  options.host = "always-wonder.invalid";
+  std::mutex mutex;
+  std::string text;
+  FeatureStoreTarget target;
+  target.repository = std::make_shared<FeatureRepository>();
+  target.api_key = kClientKey;
+  target.environment_id = "isaan";
+  target.client_evaluated = true;
+  target.max_wait = std::chrono::seconds(10);
+  target.log = [&](LogLevel, std::string_view message) {
+    const std::lock_guard<std::mutex> lock(mutex);
+    text += message;
+  };
+  const auto store = *MemcacheFeatureStore::Create(options);
   ASSERT_TRUE(store->Attach(target).ok());
   store->Close();
-  redis_server.join();
-  ::close(listener);
-  EXPECT_THAT(text, ::testing::HasSubstr("ERR"));
-  EXPECT_THAT(text, ::testing::Not(::testing::HasSubstr("pastry-password")));
+  EXPECT_THAT(text, ::testing::HasSubstr("could not find"));
+  EXPECT_THAT(text, ::testing::Not(::testing::HasSubstr("always-wonder")));
 }
 
 TEST(RedisStore, AHookThatThrows) {

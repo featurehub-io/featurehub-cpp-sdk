@@ -172,7 +172,7 @@ bool FeatureRepository::Impl::gave_up() const {
 
 bool FeatureRepository::Impl::has_source_set() const {
   const std::lock_guard<std::mutex> lock(mutex_);
-  return source_generation_.has_value();
+  return source_generation_.has_value() || only_source_set_;
 }
 
 void FeatureRepository::Impl::Close() {
@@ -426,6 +426,7 @@ NotifyResult FeatureRepository::Impl::NotifySet(
     if (kind == SetKind::kFeatureHub) {
       r.source_generation_ = r.context_.generation;
     }
+    if (kind == SetKind::kOnlySource) r.only_source_set_ = true;
     if (!first) r.PostFeaturesChanged(std::move(changed));
     if (r.readiness_ != Readiness::kFailed) {
       const bool stale = r.StoppedLocked();

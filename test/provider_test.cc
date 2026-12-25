@@ -702,6 +702,61 @@ TEST(Provider, ATransportThatThrows) {
   }
 }
 
+// Conformance replaced-connection: closed and started again for the same user,
+// a provider ignores whatever the first connection still brings.
+TEST(Provider, AReplacedConnectionIsIgnored) {
+  const auto features = [](int version, const char* value) {
+    return json::array({Feature("1", "kwong", version, "STRING", value)});
+  };
+  for (const bool before_the_new_answer : {true, false}) {
+    for (const std::string late : {"features", "rejected", "stale"}) {
+      SCOPED_TRACE(late);
+      FakeSource source;
+      ProviderOptions options = FakeOptions(source);
+      options.send_context = true;
+      options.wait_for_ready = 5s;
+      const auto provider = Make(options);
+      // The first has not answered when it is closed.
+      std::shared_ptr<FeatureRepository> old;
+      std::atomic<bool> started{false};
+      source.on_start = [&](FakeSource& s) {
+        old = s.repository;
+        started = true;
+      };
+      std::thread first([&] { (void)provider->Init(Eating("char-siu")); });
+      EXPECT_TRUE(Eventually([&] { return started.load(); }));
+      EXPECT_TRUE(provider->Shutdown().ok());
+      first.join();
+      EXPECT_TRUE(source.closed);
+      ASSERT_NE(old, nullptr);
+      const auto answer_late = [&] {
+        const uint64_t generation = old->CurrentContext().generation;
+        if (late == "features") {
+          old->NotifyFeatures(features(9, "old"), FeatureSource::kFeatureHub,
+                              generation);
+        } else if (late == "rejected") {
+          old->NotifyFailure("rejected", generation);
+        } else {
+          old->MarkEnvironmentStale(generation);
+        }
+      };
+      source.on_start = [&](FakeSource& s) {
+        EXPECT_NE(s.repository, old);
+        if (before_the_new_answer) answer_late();
+        s.repository->NotifyFeatures(features(1, "new"));
+        if (!before_the_new_answer) answer_late();
+      };
+      EventLog log(*provider);
+      ASSERT_TRUE(provider->Init(Eating("char-siu")).ok());
+      EXPECT_EQ(Read(*provider, "kwong", Eating("char-siu")), "new");
+      EXPECT_FALSE(provider->connection_failed());
+      EXPECT_FALSE(provider->environment_stale());
+      EXPECT_EQ(log.events(), std::vector<std::string>{"READY"});
+      EXPECT_TRUE(provider->Shutdown().ok());
+    }
+  }
+}
+
 TEST(Provider, CustomTransport) {
   FakeSource source;
   const auto notify = [](FakeSource& s) {

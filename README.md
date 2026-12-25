@@ -147,6 +147,10 @@ An interval is at least 5 seconds, or 0 to fetch once and never again. FeatureHu
 can ask for a different interval, which then applies. With 0, a request that fails
 is not made again, so initialisation fails at once; `SetContext` makes a new one.
 
+If your process forks, create and register the provider in the child, after the
+fork. Its connection, polling and stores run on threads, which a child process
+does not inherit: a provider from before the fork would never see another change.
+
 ## Configuration
 
 A setting in code wins over the environment.
@@ -314,8 +318,7 @@ if (store.ok()) options.stores.push_back(*store);
   returns a connection you have made with hiredis.
 - Memcache's largest item, 1 MB unless you raise it with `-I`, has to hold all of
   the features. TLS and SASL are not supported.
-- A store works for one registered provider at a time, and has a thread of its
-  own: a process that forks has to register its provider after it does.
+- A store works for one registered provider at a time.
 
 ### Without connecting to FeatureHub
 

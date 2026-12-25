@@ -245,9 +245,9 @@ class SharedStore::Worker {
     changed_.notify_all();
   }
 
-  // A store that could not be read at the start is tried again sooner.
+  // A store that could not be used at the start is tried again sooner.
   milliseconds Interval() const {
-    return read_once_ || read_only_
+    return (read_once_ && !first_write_pending_) || read_only_
                ? interval_
                : std::min<milliseconds>(interval_, std::chrono::seconds(10));
   }
@@ -279,6 +279,11 @@ class SharedStore::Worker {
         Try([this] { return backend_->Read(last_sha_); });
     if (!stored.ok()) return;
     read_once_ = true;
+    if (first_write_pending_) {
+      // The stored features are not loaded until FeatureHub's are there.
+      if (!too_large_ && WriteFirstSet()) Refresh();
+      return;
+    }
     std::vector<RawUpdate> early;
     early.swap(early_);
 
@@ -293,7 +298,11 @@ class SharedStore::Worker {
         if (early.empty()) Load(*stored);
       }
     }
-    if (early.empty()) return;
+    if (early.empty()) {
+      const std::lock_guard<std::mutex> lock(mutex_);
+      if (queue_.empty()) settled_ = true;  // there was nothing to write
+      return;
+    }
     for (const RawUpdate& update : early) Apply(update);
     if (!repository_has_set_) Refresh();
   }
@@ -307,6 +316,7 @@ class SharedStore::Worker {
     last_sha_ = stored.sha;
     known_ = AsSent(std::move(features));
     repository_has_set_ = true;
+    settled_ = true;
   }
 
   void Handle(const RawUpdate& update) {
@@ -351,7 +361,12 @@ class SharedStore::Worker {
 
   // Writes one of FeatureHub's updates.
   void Apply(const RawUpdate& update) {
-    const std::optional<Features> known_before = known_;
+    // Until there is a full set, the single features are what it has.
+    std::optional<Features> known_before = known_;
+    if (!known_before) {
+      known_before.emplace();
+      for (const auto& [id, feature] : sent_) known_before->push_back(feature);
+    }
     Features incoming;
     std::function<bool(const json&)> is_removed = [](const json&) {
       return false;
@@ -366,8 +381,7 @@ class SharedStore::Worker {
 
     switch (update.kind) {
       case RawUpdate::Kind::kFeatures: {
-        incoming = KeepNewer(ValidFeatures(update.payload),
-                             known_before.value_or(Features()));
+        incoming = KeepNewer(ValidFeatures(update.payload), *known_before);
         known_ = incoming;
         sent_.clear();
         for (const json& feature : incoming) sent_[IdOf(feature)] = feature;
@@ -382,7 +396,7 @@ class SharedStore::Worker {
         // another process has stored it since. A newer one was made again.
         std::map<std::string, int64_t> unseen;
         const std::set<std::string> last_ids = IdsOf(last_.value_or(Features()));
-        for (const json& feature : known_before.value_or(Features())) {
+        for (const json& feature : *known_before) {
           const std::string id = IdOf(feature);
           if (ids.count(id) == 0 && last_ids.count(id) == 0) {
             unseen[id] = VersionOf(feature);
@@ -432,13 +446,42 @@ class SharedStore::Worker {
     }
     for (const json& feature : incoming) unremoved_.erase(IdOf(feature));
 
+    if (first_write_pending_ ||
+        (update.kind == RawUpdate::Kind::kFeatures && !settled_)) {
+      first_write_pending_ = true;
+      Unremove(removed);
+      WriteFirstSet();
+      return;
+    }
     if (Write(incoming, is_removed, note)) return;
     // Until these are written, a refresh must not undo them.
     unwritten_ = Merge(incoming, std::move(unwritten_));
+    Unremove(removed);
+  }
+
+  void Unremove(const std::map<std::string, int64_t>& removed) {
     for (const auto& [id, version] : removed) {
       const auto [it, added] = unremoved_.emplace(id, version);
       if (!added) it->second = std::max(it->second, version);
     }
+  }
+
+  // FeatureHub's first full set came before this store's features were loaded.
+  // It is written, with what has followed, before anything is: until then it
+  // is tried again at each update and refresh. What was there when the store
+  // was first read and is not in it no longer exists.
+  bool WriteFirstSet() {
+    const Features set = *known_;
+    const std::set<std::string> ids = IdsOf(set);
+    std::set<std::string> gone = IdsOf(last_.value_or(Features()));
+    for (const std::string& id : ids) gone.erase(id);
+    const auto is_gone = [&gone](const json& f) {
+      return gone.count(IdOf(f)) > 0;
+    };
+    if (!Write(set, is_gone, [](const json&) {})) return false;
+    first_write_pending_ = false;
+    settled_ = true;
+    return true;
   }
 
   // Tries until it succeeds, as another process can write at the same time, or
@@ -447,6 +490,7 @@ class SharedStore::Worker {
              const std::function<bool(const json&)>& is_removed,
              const std::function<void(const json&)>& note) {
     std::string error = "other processes keep writing";
+    too_large_ = false;
     for (int attempt = 0; attempt < options_.retry_update_count; ++attempt) {
       if (attempt > 0 && !WaitBackoff()) return false;
       const absl::StatusOr<Stored> stored =
@@ -489,6 +533,7 @@ class SharedStore::Worker {
         return true;
       } else if (*written == SharedBackend::Written::kTooLarge) {
         error = "the features are too large for it";
+        too_large_ = true;
         break;
       }
     }
@@ -568,6 +613,11 @@ class SharedStore::Worker {
   uint64_t handled_ = 0;    // the number of the last update taken
   bool read_once_ = false;  // the store has been read
   std::vector<RawUpdate> early_;  // what came before that
+  // Whether the stored features have been loaded, or FeatureHub's written; and
+  // whether its first full set still has to be written before they are.
+  bool settled_ = false;
+  bool first_write_pending_ = false;
+  bool too_large_ = false;  // the last write was
   // Whether the repository has had a full set, from FeatureHub or this store.
   bool repository_has_set_ = false;
   // Of the features last read or written; none while the repository lacks

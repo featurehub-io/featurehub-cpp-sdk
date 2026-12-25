@@ -147,5 +147,20 @@ TEST(OneUser, DoesNotApplyToAClientEvaluatedKey) {
   }
 }
 
+// Keys are compared by byte: these two look the same.
+TEST(OneUser, ComposedAndDecomposedKeysAreTwoUsers) {
+  const std::string composed = "orm\xC3\xA9";
+  const std::string decomposed = "orme\xCC\x81";
+  TestServer server(Who);
+  const auto provider = Make(PollingOptions(server, 60s, kServerKey));
+  ASSERT_TRUE(provider->Init(User(composed)).ok());
+  ExpectRefused(*provider, server, User(decomposed));
+  EXPECT_THAT(std::string(provider->SetContext(User(decomposed)).message()),
+              Not(HasSubstr("orm")));
+  const auto details =
+      *provider->GetStringEvaluation("who", "d", User(composed));
+  EXPECT_FALSE(details->GetErrorCode());
+}
+
 }  // namespace
 }  // namespace featurehub::testing

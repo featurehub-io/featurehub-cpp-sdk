@@ -751,11 +751,32 @@ TEST(Polling, TheFirstRequestHasTheContext) {
                 openfeature::ErrorCode::kProviderNotReady);
       std::this_thread::sleep_for(20ms);
       EXPECT_EQ(server.request_count(), 0);
-      ASSERT_TRUE(provider->Init(Eating("mango")).ok());
+      // Flags, held and not, are read all the while a context is on its way.
+      const auto while_reading = [&](const char* snack, const auto& change) {
+        std::atomic<bool> done{false};
+        std::vector<std::thread> readers;
+        for (const char* const flag : {"who", "always-wonder"}) {
+          readers.emplace_back([&, flag] {
+            while (!done) {
+              (void)provider->GetStringEvaluation(flag, "d", Eating(snack));
+              std::this_thread::sleep_for(1ms);
+            }
+          });
+        }
+        std::this_thread::sleep_for(5ms);
+        EXPECT_TRUE(change().ok());
+        done = true;
+        for (std::thread& reader : readers) reader.join();
+      };
+      while_reading("mango", [&] { return provider->Init(Eating("mango")); });
+      while_reading("tofu", [&] { return provider->SetContext(Eating("tofu")); });
       const auto requests = server.requests();
-      ASSERT_EQ(requests.size(), 1);
+      ASSERT_EQ(requests.size(), 2);
       EXPECT_EQ(requests[0].Header("x-featurehub"), SnackHeader("mango"));
-      EXPECT_THAT(requests[0].target, Not(HasSubstr("contextSha=0&")));
+      EXPECT_EQ(requests[1].Header("x-featurehub"), SnackHeader("tofu"));
+      for (const auto& request : requests) {
+        EXPECT_THAT(request.target, Not(HasSubstr("contextSha=0&")));
+      }
     }
   }
 }

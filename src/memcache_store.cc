@@ -52,7 +52,7 @@ class Connection {
             host.c_str(), absl::StrCat(port).c_str(), &hints, &addresses);
         error != 0) {
       return absl::UnavailableError(
-          absl::StrCat("could not find ", host, ": ", ::gai_strerror(error)));
+          absl::StrCat("could not find the server: ", ::gai_strerror(error)));
     }
     absl::Status status = absl::UnavailableError("no address");
     for (const addrinfo* a = addresses; a != nullptr; a = a->ai_next) {

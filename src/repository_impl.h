@@ -91,7 +91,8 @@ class FeatureRepository::Impl {
   void GiveUp(uint64_t generation);
   void TryAgain();
   bool gave_up() const;
-  // Whether FeatureHub, not a store, has ever sent a full set.
+  // Whether the provider's source, FeatureHub or a read-only provider's shared
+  // store, has ever given a full set.
   bool has_source_set() const;
 
   Evaluation Evaluate(
@@ -146,6 +147,7 @@ class FeatureRepository::Impl {
   uint64_t held_generation_ = 0;
   // The context of the last full set that was not a store's.
   std::optional<uint64_t> source_generation_;
+  bool only_source_set_ = false;  // a read-only provider's
   std::optional<uint64_t> given_up_generation_;
 
   int next_listener_ = 1;

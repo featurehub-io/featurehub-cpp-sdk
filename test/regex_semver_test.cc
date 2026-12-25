@@ -150,6 +150,12 @@ TEST(Semver, Ranges) {
            {"1.x - 1.x", "1.9.7", true},
            {"1.0.0 - x", "1.9.7", true},
            {"<0.0.0-0 || ^1.0.0", "1.1.0", true},
+           // rollout-strategies.yaml vectors, 2.1.5
+           {"^1.2+build", "1.3.0", true},
+           {"^1.2+build", "2.0.0", false},
+           {"* || >=1.2.3-beta", "1.2.3-beta", false},
+           {">=0.0.0 || >=1.2.3-beta", "1.2.3-beta", false},
+           {">=1.2.3-beta || ^3.0.0", "1.2.3-beta", true},
        }) {
     const auto range = SemverRange::Parse(c.range);
     ASSERT_NE(range, nullptr) << c.range;

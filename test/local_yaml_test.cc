@@ -97,6 +97,46 @@ TEST_F(LocalYamlTest, IsIgnoredOnceFeatureHubHasSentItsFeatures) {
   EXPECT_EQ(repository->readiness(), Readiness::kStale);
 }
 
+// Conformance read-only-yaml-after-store.
+TEST_F(LocalYamlTest, IsIgnoredOnceAReadOnlyStoreHasLoaded) {
+  Write("flagValues: {kwong-pastry: mango, new-key: 1}");
+  const auto repository = std::make_shared<FeatureRepository>();
+  LocalYamlFeatureStore store(file_, quiet_);
+  FeatureStoreTarget target;
+  target.repository = repository;
+  target.read_only = true;
+  ASSERT_TRUE(store.Attach(target).ok());
+  EXPECT_EQ(repository->impl().Evaluate("kwong-pastry", {}, {}).value, "mango");
+
+  repository->impl().ReplaceWithStored(nlohmann::json::array(
+      {Feature("1", "kwong-pastry", -1, "STRING", "durian")}));
+  std::atomic<int> told{0};
+  repository->AddFeaturesChangedListener([&](const auto&) { ++told; });
+  uint64_t number = 0;
+  repository->impl().AddRawUpdateListener([&](const auto&) { ++told; }, &number);
+  ASSERT_TRUE(store.Attach(target).ok());
+  EXPECT_EQ(told, 0);
+  EXPECT_EQ(repository->impl().Evaluate("kwong-pastry", {}, {}).value, "durian");
+  EXPECT_EQ(repository->impl().Evaluate("new-key", {}, {}).feature, nullptr);
+}
+
+// A parser's message can quote the file (conformance errors-in-logs).
+TEST_F(LocalYamlTest, ErrorsDoNotQuoteTheFile) {
+  for (const char* const text :
+       {"flagValues:\n  kwong: *always-wonder\n",
+        "flagValues:\n  always-wonder: [1\n",
+        "flagValues:\n  kwong: !<always-wonder 1\n"}) {
+    Write(text);
+    std::string log;
+    LocalYamlValueInterceptor::Options options;
+    options.filename = file_;
+    options.log = [&log](LogLevel, std::string_view message) { log += message; };
+    const LocalYamlValueInterceptor interceptor(options);
+    EXPECT_NE(log.find("line "), std::string::npos) << log;
+    EXPECT_EQ(log.find("always"), std::string::npos) << log;
+  }
+}
+
 TEST_F(LocalYamlTest, StoreIds) {
   Write("flagValues: {my-feature: 1, alpha: 1, kwong-pastry: 1}");
   const auto repository = std::make_shared<FeatureRepository>();

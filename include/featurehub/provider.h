@@ -116,7 +116,9 @@ struct ProviderEvent {
 //   api.SetProviderAndWait(*provider);
 //   api.GetClient()->GetBooleanValue("new-checkout", false, context);
 //
-// All methods can be called from any thread.
+// All methods can be called from any thread. A process that forks has to create
+// and register its provider after it does: the threads that keep the features
+// up to date do not survive a fork.
 class FeatureHubProvider : public openfeature::FeatureProvider {
  public:
   using EventListener = std::function<void(const ProviderEvent&)>;
