@@ -13,6 +13,7 @@
 #include "src/config.h"
 #include "src/hash.h"
 #include "src/js.h"
+#include "src/repository_impl.h"
 
 namespace featurehub {
 namespace {
@@ -139,6 +140,12 @@ LocalYamlFeatureStore::LocalYamlFeatureStore(std::string filename,
 
 absl::Status LocalYamlFeatureStore::Attach(
     const FeatureStoreTarget& target) {
+  if (target.repository->impl().has_source_set()) {
+    log_(LogLevel::kWarning,
+         absl::StrCat("ignored the features in ", filename_,
+                      ", as FeatureHub has sent its own"));
+    return absl::OkStatus();
+  }
   json features = json::array();
   for (const auto& [key, value] : ReadValues(filename_, log_)) {
     const FeatureType type = DetectType(value);

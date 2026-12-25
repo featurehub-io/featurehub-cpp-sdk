@@ -84,6 +84,31 @@ Features Merge(const Features& incoming, Features base) {
   return base;
 }
 
+// `feature` in place of its older copy, or one from before a rename, if any.
+void Put(const json& feature, Features* features) {
+  for (json& held : *features) {
+    if (IdOf(held) != IdOf(feature)) continue;
+    if (VersionOf(feature) >= VersionOf(held)) held = feature;
+    return;
+  }
+  features->push_back(feature);
+}
+
+// FeatureHub's full set with the newer versions of its features that this
+// process has, as the repository keeps those. Not of one it has renamed.
+Features KeepNewer(Features set, const Features& known) {
+  std::map<std::string, const json*> by_id;
+  for (const json& feature : known) by_id[IdOf(feature)] = &feature;
+  for (json& feature : set) {
+    const auto it = by_id.find(IdOf(feature));
+    if (it != by_id.end() && Text(*it->second, "key") == Text(feature, "key") &&
+        VersionOf(*it->second) > VersionOf(feature)) {
+      feature = *it->second;
+    }
+  }
+  return set;
+}
+
 template <typename Predicate>
 void EraseIf(Features* features, Predicate predicate) {
   features->erase(std::remove_if(features->begin(), features->end(), predicate),
@@ -295,8 +320,19 @@ class SharedStore::Worker {
     }
     // Nothing has been read yet. Keep what FeatureHub has sent, in short.
     if (update.kind == RawUpdate::Kind::kFeatures) {
+      Features before;
+      for (const RawUpdate& earlier : early_) {
+        if (earlier.kind == RawUpdate::Kind::kFeatures) {
+          before = earlier.payload.get<Features>();
+        } else if (earlier.kind == RawUpdate::Kind::kDelete) {
+          EraseIf(&before,
+                  [&](const json& f) { return IsSame(f, earlier.payload); });
+        } else if (IsFeature(earlier.payload)) {
+          Put(earlier.payload, &before);
+        }
+      }
       early_ = {update};
-      early_[0].payload = ValidFeatures(update.payload);
+      early_[0].payload = KeepNewer(ValidFeatures(update.payload), before);
     } else if (!early_.empty() &&
                early_[0].kind == RawUpdate::Kind::kFeatures) {
       Features set = early_[0].payload.get<Features>();
@@ -304,7 +340,7 @@ class SharedStore::Worker {
         EraseIf(&set,
                 [&](const json& f) { return IsSame(f, update.payload); });
       } else if (IsFeature(update.payload)) {
-        set = Merge({update.payload}, std::move(set));
+        Put(update.payload, &set);
       }
       early_[0].payload = std::move(set);
     } else {
@@ -330,7 +366,8 @@ class SharedStore::Worker {
 
     switch (update.kind) {
       case RawUpdate::Kind::kFeatures: {
-        incoming = ValidFeatures(update.payload);
+        incoming = KeepNewer(ValidFeatures(update.payload),
+                             known_before.value_or(Features()));
         known_ = incoming;
         sent_.clear();
         for (const json& feature : incoming) sent_[IdOf(feature)] = feature;
@@ -341,7 +378,22 @@ class SharedStore::Worker {
         const std::set<std::string> ids = IdsOf(incoming);
         std::set<std::string> gone = IdsOf(last_.value_or(Features()));
         for (const std::string& id : ids) gone.erase(id);
-        is_removed = [gone](const json& f) { return gone.count(IdOf(f)) > 0; };
+        // Nor does one it had from FeatureHub and could not write, though
+        // another process has stored it since. A newer one was made again.
+        std::map<std::string, int64_t> unseen;
+        const std::set<std::string> last_ids = IdsOf(last_.value_or(Features()));
+        for (const json& feature : known_before.value_or(Features())) {
+          const std::string id = IdOf(feature);
+          if (ids.count(id) == 0 && last_ids.count(id) == 0) {
+            unseen[id] = VersionOf(feature);
+          }
+        }
+        is_removed = [gone, unseen](const json& f) {
+          const std::string id = IdOf(f);
+          const auto it = unseen.find(id);
+          return gone.count(id) > 0 ||
+                 (it != unseen.end() && VersionOf(f) <= it->second);
+        };
         for (const std::optional<Features>* const seen :
              std::initializer_list<const std::optional<Features>*>{
                  &last_, &known_before}) {
@@ -454,9 +506,11 @@ class SharedStore::Worker {
       last_sha_.reset();
     }
     last_ = features;
-    known_ = AsSent(features);
     ForgetWritten(features);
     unremoved_.clear();
+    // Without what other processes have removed, and with what they have added:
+    // it is what to write again if the store loses it.
+    known_ = AsSent(Merge(unwritten_, features));
   }
 
   // A stored copy can be from before a feature was renamed, or its type

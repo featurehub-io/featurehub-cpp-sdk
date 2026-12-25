@@ -5,6 +5,7 @@
 #include <cstdlib>
 #include <fstream>
 
+#include "src/repository_impl.h"
 #include "test/provider_util.h"
 
 namespace featurehub::testing {
@@ -68,6 +69,32 @@ TEST_F(LocalYamlTest, StoreAndInterceptorTogether) {
   EXPECT_EQ(Read(*provider, "kwong-pastry", user), "durian and more");
   EXPECT_EQ((*provider->GetIntegerEvaluation("new-key", 0, user))->GetErrorCode(),
             openfeature::ErrorCode::kFlagNotFound);
+}
+
+// feature-store.yaml after_featurehub: its set would remove the others.
+TEST_F(LocalYamlTest, IsIgnoredOnceFeatureHubHasSentItsFeatures) {
+  Write("flagValues: {kwong-pastry: mango, new-key: 1}");
+  const auto repository = std::make_shared<FeatureRepository>();
+  std::atomic<int> warnings{0};
+  LocalYamlFeatureStore store(
+      file_, [&warnings](LogLevel, std::string_view) { ++warnings; });
+  FeatureStoreTarget target;
+  target.repository = repository;
+  repository->NotifyFeatures(nlohmann::json::array(
+      {Feature("1", "kwong-pastry", 0, "STRING", "durian"),
+       Feature("2", "orm", 1, "STRING", "uni")}));
+  std::atomic<int> changes{0};
+  repository->AddFeaturesChangedListener([&](const auto&) { ++changes; });
+  ASSERT_TRUE(store.Attach(target).ok());
+  EXPECT_EQ(changes, 0);
+  EXPECT_EQ(warnings, 1);
+  EXPECT_EQ(repository->impl().Evaluate("kwong-pastry", {}, {}).value, "durian");
+  EXPECT_EQ(repository->impl().Evaluate("orm", {}, {}).value, "uni");
+  EXPECT_EQ(repository->impl().Evaluate("new-key", {}, {}).feature, nullptr);
+  // While the user's change of context is waited for, too.
+  repository->impl().ChangeContext({{"snack", {false, {"mango"}}}});
+  ASSERT_TRUE(store.Attach(target).ok());
+  EXPECT_EQ(repository->readiness(), Readiness::kStale);
 }
 
 TEST_F(LocalYamlTest, StoreIds) {

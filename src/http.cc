@@ -204,7 +204,6 @@ HttpResponse HttpClient::Perform(const HttpRequest& request,
     return std::move(response);
   }
   CURL* const curl = easy.get();
-  char error[CURL_ERROR_SIZE] = "";
 
   std::unique_ptr<curl_slist, ListDeleter> headers;
   const auto add_header = [&headers](const std::string& line) {
@@ -228,7 +227,6 @@ HttpResponse HttpClient::Perform(const HttpRequest& request,
   curl_easy_setopt(curl, CURLOPT_PROTOCOLS, CURLPROTO_HTTP | CURLPROTO_HTTPS);
 #endif
   curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
-  curl_easy_setopt(curl, CURLOPT_ERRORBUFFER, error);
   curl_easy_setopt(curl, CURLOPT_SUPPRESS_CONNECT_HEADERS, 1L);
   curl_easy_setopt(curl, CURLOPT_TCP_KEEPALIVE, 1L);
   curl_easy_setopt(curl, CURLOPT_HEADERFUNCTION, OnHeaderLine);
@@ -275,8 +273,8 @@ HttpResponse HttpClient::Perform(const HttpRequest& request,
       } else {
         end = result == CURLE_OPERATION_TIMEDOUT ? End::kTimedOut
                                                  : End::kFailed;
-        response.error =
-            error[0] != '\0' ? error : curl_easy_strerror(result);
+        // Not CURLOPT_ERRORBUFFER's text, which can have a part of the URL.
+        response.error = curl_easy_strerror(result);
       }
     }
     if (end) break;
