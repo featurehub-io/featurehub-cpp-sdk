@@ -1,14 +1,17 @@
 #ifndef FEATUREHUB_SRC_REPOSITORY_IMPL_H_
 #define FEATUREHUB_SRC_REPOSITORY_IMPL_H_
 
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cstdint>
 #include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include "src/dispatcher.h"
@@ -27,9 +30,35 @@ struct Evaluation {
   bool split = false;
 };
 
+// One of FeatureHub's updates, as it arrived. They are numbered from 1.
+struct RawUpdate {
+  enum class Kind { kFeatures, kFeature, kDelete };
+  Kind kind;
+  nlohmann::json payload;
+  uint64_t number;
+};
+
 class FeatureRepository::Impl {
  public:
   using Clock = std::chrono::steady_clock;
+  using RawUpdateListener = std::function<void(const RawUpdate&)>;
+
+  // Follows FeatureHub's updates, though not a store's. The listener is called
+  // with the repository locked, so that none is missed or out of order: it
+  // must only queue the update. Sets `number` to that of the last one before.
+  int AddRawUpdateListener(RawUpdateListener listener, uint64_t* number);
+  void RemoveRawUpdateListener(int id);
+
+  // Applies a shared store's full set, unless FeatureHub has sent something
+  // after update `number`: the stored features may be older. Returns whether
+  // it was applied.
+  bool NotifyStored(const nlohmann::json& features, uint64_t number);
+  // Applies a read-only provider's store's full set. It is the only source, so
+  // the versions held do not matter.
+  void ReplaceWithStored(const nlohmann::json& features);
+
+  // Of the features held.
+  std::vector<std::pair<std::string, int64_t>> IdsAndVersions() const;
 
   void SetLog(LogHandler log);
   void Log(LogLevel level, std::string_view message) const;
@@ -49,6 +78,12 @@ class FeatureRepository::Impl {
   // Ends every wait for good.
   void Close();
 
+  // How many of the source's polls have failed, and how many had when whoever
+  // is asking for the current context began to. One that failed since then is
+  // the answer: callers who wait for the same request share its failure.
+  std::atomic<uint64_t> failed_polls{0};
+  std::atomic<uint64_t> failed_polls_when_asked{0};
+
   Evaluation Evaluate(
       std::string_view key, const internal::Attributes& context,
       const std::vector<std::shared_ptr<ValueInterceptor>>& interceptors) const;
@@ -63,6 +98,11 @@ class FeatureRepository::Impl {
     return generation && *generation != context_.generation;
   }
   bool StoppedLocked() const { return connection_failed_ || environment_stale_; }
+  enum class SetKind { kFeatureHub, kStore, kOnlySource };
+  NotifyResult NotifySet(const nlohmann::json& features, SetKind kind,
+                         std::optional<uint64_t> generation,
+                         std::optional<uint64_t> after_update);
+  void PublishRaw(RawUpdate::Kind kind, const nlohmann::json& payload);
   void SetReadiness(Readiness readiness);
   // Nothing more will be fetched: if a change back to the context whose
   // features are held was in progress, they are the ones it was to fetch.
@@ -88,11 +128,15 @@ class FeatureRepository::Impl {
   // The context the features held were fetched for.
   std::string held_header_;
   uint64_t held_generation_ = 0;
+  // The context of the last full set that was not a store's.
+  std::optional<uint64_t> source_generation_;
 
   int next_listener_ = 1;
   internal::Listeners<ReadinessListener> readiness_listeners_;
   internal::Listeners<ConnectionEventListener> connection_listeners_;
   internal::Listeners<FeaturesChangedListener> features_listeners_;
+  internal::Listeners<RawUpdateListener> raw_listeners_;
+  uint64_t updates_ = 0;  // how many FeatureHub has sent
   internal::Dispatcher dispatcher_;
   LogHandler log_;
 };

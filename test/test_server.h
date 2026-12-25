@@ -46,6 +46,9 @@ class TestServer {
     // Waits, or returns early if the server is stopping.
     void Wait(milliseconds time);
     void Hang() { Wait(std::chrono::minutes(1)); }
+    // Sends nothing more until the client closes the connection. Returns false
+    // if the server stops first.
+    bool WaitForDrop();
 
    private:
     TestServer* server_;
@@ -92,6 +95,10 @@ inline std::string Body(const nlohmann::json& features) {
   return nlohmann::json::array({{{"id", "isaan"}, {"features", features}}})
       .dump();
 }
+
+// featurehub-protocol.yaml request-urls.escapes: an Edge URL's query that HTTP
+// libraries rewrite, and that must be sent as it is.
+constexpr char kEscapes[] = "t=%7e%7E%41%2d%e0+x%20&flag&t=2";
 
 }  // namespace featurehub::testing
 

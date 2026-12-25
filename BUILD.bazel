@@ -6,11 +6,19 @@ cc_library(
     name = "openfeature",
     srcs = glob(
         ["src/*.cc"],
-        exclude = ["src/local_yaml.cc"],
+        exclude = [
+            "src/local_yaml.cc",
+            "src/memcache_store.cc",
+            "src/redis_store.cc",
+        ],
     ),
     hdrs = glob(
         ["include/featurehub/*.h"],
-        exclude = ["include/featurehub/local_yaml.h"],
+        exclude = [
+            "include/featurehub/local_yaml.h",
+            "include/featurehub/memcache_store.h",
+            "include/featurehub/redis_store.h",
+        ],
     ),
     implementation_deps = [
         ":internal_headers",
@@ -43,6 +51,31 @@ cc_library(
         ":internal_headers",
         "@abseil-cpp//absl/strings",
         "@yaml-cpp",
+    ],
+    strip_include_prefix = "include",
+    deps = [":openfeature"],
+)
+
+cc_library(
+    name = "redis",
+    srcs = ["src/redis_store.cc"],
+    hdrs = ["include/featurehub/redis_store.h"],
+    implementation_deps = [
+        ":internal_headers",
+        "@abseil-cpp//absl/strings",
+        "@hiredis",
+    ],
+    strip_include_prefix = "include",
+    deps = [":openfeature"],
+)
+
+cc_library(
+    name = "memcache",
+    srcs = ["src/memcache_store.cc"],
+    hdrs = ["include/featurehub/memcache_store.h"],
+    implementation_deps = [
+        ":internal_headers",
+        "@abseil-cpp//absl/strings",
     ],
     strip_include_prefix = "include",
     deps = [":openfeature"],

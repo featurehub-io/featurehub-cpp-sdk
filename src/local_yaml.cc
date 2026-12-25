@@ -137,7 +137,8 @@ LocalYamlFeatureStore::LocalYamlFeatureStore(std::string filename,
     : filename_(ResolveFilename(std::move(filename))),
       log_(log ? std::move(log) : internal::DefaultLog()) {}
 
-absl::Status LocalYamlFeatureStore::Attach(FeatureRepository& repository) {
+absl::Status LocalYamlFeatureStore::Attach(
+    const FeatureStoreTarget& target) {
   json features = json::array();
   for (const auto& [key, value] : ReadValues(filename_, log_)) {
     const FeatureType type = DetectType(value);
@@ -150,7 +151,7 @@ absl::Status LocalYamlFeatureStore::Attach(FeatureRepository& repository) {
   }
   // A file that could not be read must not make the provider ready.
   if (!features.empty()) {
-    repository.NotifyFeatures(features, FeatureSource::kStore);
+    target.repository->NotifyFeatures(features, FeatureSource::kStore);
   }
   return absl::OkStatus();
 }

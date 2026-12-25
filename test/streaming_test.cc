@@ -43,7 +43,7 @@ TEST(Streaming, FollowsEvents) {
   ASSERT_TRUE(provider->Init(User("orm")).ok());
   EXPECT_EQ(Read(*provider, "kwong", User("orm")), "pastry");
   ASSERT_TRUE(Eventually([&] { return log.events().size() == 4; }));
-  EXPECT_THAT(log.events(), ElementsAre("READY", "CHANGED ling",
+  EXPECT_THAT(log.AtLeast(4), ElementsAre("READY", "CHANGED ling",
                                         "CHANGED kwong", "CHANGED ling"));
   EXPECT_EQ(Read(*provider, "kwong", User("orm")), "juad");
   const auto requests = server.requests();
@@ -53,6 +53,37 @@ TEST(Streaming, FollowsEvents) {
   EXPECT_EQ(requests[0].Header("x-gateway"), "omu");
   EXPECT_FALSE(requests[0].Has("last-event-id"));
   EXPECT_FALSE(requests[0].Has("x-featurehub"));
+}
+
+TEST(Streaming, AnEdgeUrlWithAQuery) {
+  TestServer server([](const Request&, int, Reply& r) {
+    r.Stream();
+    r.Event("features", Features(1, "pastry"));
+    r.Hang();
+  });
+  for (const char* const path : {"/edge?", "/edge/?"}) {
+    ProviderOptions options = OptionsFor(server);
+    options.edge_url += std::string(path) + "tenant=omu%26co&contextSha=x&b=tofu";
+    ASSERT_TRUE(Make(options)->Init(User("ling")).ok());
+    EXPECT_EQ(server.requests().back().target,
+              "/edge/features/default/isaan/ling*orm?tenant=omu%26co&b=tofu&"
+              "contextSha=0&sdk_version=2");
+  }
+  EXPECT_EQ(server.request_count(), 2);
+}
+
+TEST(Streaming, TheEdgeUrlsEscapesAreSentAsTheyAre) {
+  TestServer server([](const Request&, int, Reply& r) {
+    r.Stream();
+    r.Event("features", Features(1, "pastry"));
+    r.Hang();
+  });
+  ProviderOptions options = OptionsFor(server);
+  options.edge_url += std::string("/edge/?") + kEscapes;
+  ASSERT_TRUE(Make(options)->Init(User("ling")).ok());
+  EXPECT_EQ(server.requests().at(0).target,
+            std::string("/edge/features/default/isaan/ling*orm?") + kEscapes +
+                "&contextSha=0&sdk_version=2");
 }
 
 TEST(Streaming, QuietConnectionsAreNotFailures) {
@@ -69,7 +100,7 @@ TEST(Streaming, QuietConnectionsAreNotFailures) {
   EventLog log(*provider);
   ASSERT_TRUE(provider->Init(User("orm")).ok());
   ASSERT_TRUE(Eventually([&] { return server.request_count() >= 6; }));
-  EXPECT_THAT(log.events(), ElementsAre("READY"));
+  EXPECT_THAT(log.AtLeast(1), ElementsAre("READY"));
   EXPECT_EQ(Read(*provider, "kwong", User("orm")), "pastry");
   const auto requests = server.requests();
   EXPECT_FALSE(requests[0].Has("last-event-id"));
@@ -194,7 +225,7 @@ TEST(Streaming, Statuses) {
     const auto provider = Make(OptionsFor(server));
     EventLog log(*provider);
     EXPECT_FALSE(provider->Init(User("orm")).ok());
-    EXPECT_THAT(log.events(), ElementsAre("ERROR PROVIDER_FATAL"));
+    EXPECT_THAT(log.AtLeast(1), ElementsAre("ERROR PROVIDER_FATAL"));
     EXPECT_EQ(server.request_count(), 1);
   }
   for (const int status : {302, 500, 503}) {
@@ -246,7 +277,7 @@ TEST(Streaming, AStaleEnvironment) {
     ASSERT_TRUE(provider->Init(User("orm")).ok());
     ASSERT_TRUE(Eventually([&] { return log.events().size() == 2; }));
     std::this_thread::sleep_for(150ms);
-    EXPECT_THAT(log.events(), ElementsAre("READY", "STALE"));
+    EXPECT_THAT(log.AtLeast(2), ElementsAre("READY", "STALE"));
     EXPECT_TRUE(provider->environment_stale());
     EXPECT_EQ(server.request_count(), 1);
     EXPECT_EQ(Read(*provider, "kwong", User("orm")), "pastry");
@@ -271,16 +302,16 @@ TEST(Streaming, ServerEvaluatedContexts) {
     if (n != 2) r.Hang();  // the second is dropped
   });
   const auto provider = Make(OptionsFor(server, kServerKey));
-  ASSERT_TRUE(provider->Init(User("ling")).ok());
-  EXPECT_EQ(Read(*provider, "kwong", User("ling")), "userkey=ling");
-  EXPECT_EQ(Read(*provider, "kwong", User("orm")), "userkey=orm");
+  ASSERT_TRUE(provider->Init(Eating("char-siu")).ok());
+  EXPECT_EQ(Read(*provider, "kwong", Eating("char-siu")), SnackHeader("char-siu"));
+  EXPECT_EQ(Read(*provider, "kwong", Eating("mango")), SnackHeader("mango"));
   ASSERT_TRUE(Eventually([&] { return server.request_count() == 3; }));
   const auto requests = server.requests();
-  EXPECT_EQ(requests[0].Header("x-featurehub"), "userkey=ling");
+  EXPECT_EQ(requests[0].Header("x-featurehub"), SnackHeader("char-siu"));
   EXPECT_THAT(requests[1].target, HasSubstr("?contextSha="));
   EXPECT_NE(requests[0].target, requests[1].target);
   EXPECT_FALSE(requests[1].Has("last-event-id"));  // it was another context's
-  EXPECT_EQ(requests[2].Header("x-featurehub"), "userkey=orm");
+  EXPECT_EQ(requests[2].Header("x-featurehub"), SnackHeader("mango"));
   EXPECT_EQ(requests[2].Header("last-event-id"), "uni");
   EXPECT_FALSE(provider->connection_failed());
 }
@@ -294,9 +325,9 @@ TEST(Streaming, AContextChangeDoesNotWaitOutABackoff) {
   ProviderOptions options = OptionsFor(server, kServerKey);
   options.reconnect_policy.network_delay = 60s;
   const auto provider = Make(options);
-  ASSERT_TRUE(provider->Init(User("ling")).ok());
+  ASSERT_TRUE(provider->Init(Eating("char-siu")).ok());
   std::this_thread::sleep_for(50ms);
-  EXPECT_EQ(Read(*provider, "kwong", User("orm")), "userkey=orm");
+  EXPECT_EQ(Read(*provider, "kwong", Eating("mango")), SnackHeader("mango"));
 }
 
 TEST(Streaming, ASilentStreamIsReconnected) {

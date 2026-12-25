@@ -184,6 +184,20 @@ TEST(Http, EdgeUrls) {
   EXPECT_EQ(EdgeUrl("https://omu.co/fh?tier=a&sdk_version=1&contextSha=x",
                     "/features/k", {{"contextSha", "0"}, {"sdk_version", "2"}}),
             "https://omu.co/fh/features/k?tier=a&contextSha=0&sdk_version=2");
+  // A server called "features".
+  EXPECT_EQ(EdgeUrl("http://features/", "/features", {}),
+            "http://features/features");
+  EXPECT_EQ(EdgeUrl("http://features/features//#kwong?a", "/features", {}),
+            "http://features/features");
+  // request_url.query_encode, which is not how a path is encoded.
+  EXPECT_EQ(EdgeUrl("http://omu.co", "/features/o'm", {{"apiKey", "o'm"}}),
+            "http://omu.co/features/o'm?apiKey=o%27m");
+  // Escapes that are not.
+  EXPECT_EQ(EdgeUrl("http://omu.co?api%4&%zz&api%4Bey=x&apiKey%", "/features", {}),
+            "http://omu.co/features?api%254&%25zz&apiKey%25");
+  // One that is, once a line break is removed.
+  EXPECT_EQ(EdgeUrl("http://omu.co?q=%4\n1", "/features", {}),
+            "http://omu.co/features?q=%41");
 }
 
 }  // namespace

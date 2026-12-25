@@ -30,8 +30,9 @@ struct ProviderOptions {
   std::string edge_url;
   // An API key (FEATUREHUB_CLIENT_API_KEY, or else FEATUREHUB_SERVER_API_KEY).
   // With a client-evaluated key, one containing a '*', every flag is evaluated
-  // here for its own context. A server-evaluated key gives the provider one
-  // context at a time: it is for processes that act for one user.
+  // here for its own context: a server that handles many users needs one. A
+  // server-evaluated key is for one user, one provider and one context, never
+  // more.
   std::string api_key;
 
   // Streaming, unless there is a poll interval (FEATUREHUB_CONNECT_TYPE).
@@ -69,6 +70,13 @@ struct ProviderOptions {
   // Asked in order; the first that matches supplies the value.
   std::vector<std::shared_ptr<ValueInterceptor>> interceptors;
   std::vector<std::shared_ptr<FeatureStore>> stores;
+
+  // Gets features from a shared store (Redis or Memcache) alone, without
+  // connecting to FeatureHub or writing to the store. Another process has to
+  // keep the store up to date. It needs a client-evaluated api_key, which names
+  // the environment and is sent nowhere; edge_url and the settings of the
+  // connection are ignored.
+  bool read_only = false;
 
   // Replaces the connection to FeatureHub with another source of features.
   TransportFactory transport_factory;
@@ -158,10 +166,12 @@ class FeatureHubProvider : public openfeature::FeatureProvider {
       FeatureRepository::ConnectionEventListener listener);
   void RemoveConnectionEventListener(int id);
 
-  // With a server-evaluated key: fetches the context's features, if they are
-  // not held, and waits for them. Resolving a flag does this too; this one also
-  // asks again if an earlier request for the same context failed. Does nothing
-  // with a client-evaluated key.
+  // For when the attributes of a server-evaluated key's one user change:
+  // fetches the context's features, if they are not held, and waits for them.
+  // Resolving a flag does this too; this one also asks again if an earlier
+  // request for the same context failed. Not for changing to another user:
+  // shut this provider down, and create a new one. Does nothing with a
+  // client-evaluated key.
   absl::Status SetContext(const openfeature::EvaluationContext& ctx);
 
  private:

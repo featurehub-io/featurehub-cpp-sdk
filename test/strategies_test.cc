@@ -66,11 +66,32 @@ TEST(Strategies, RegexVectors) {
            {R"(^a{,2}$)", "a{,2}", true},
            {R"(a(?<=a)?)", "a", false},
            {R"(a(?=b)?)", "a", true},
+           {R"(^\p{L}$)", "p{L}", true},
+           {R"(^\p{L}$)", "o", false},
+           {R"(^\pL$)", "pL", true},
+           {R"(^\p{2}$)", "pp", true},
+           {R"(^[\p{L}]$)", "L", true},
+           {R"(^[\p{L}]$)", "o", false},
+           {R"(^\P{L}$)", "P{L}", true},
+           {R"(^\P{L}$)", "1", false},
+           {R"(^\k$)", "k", true},
+           {R"(^\k<a>$)", "k<a>", true},
        }) {
     EXPECT_EQ(Matches("STRING", "REGEX", json::array({c.pattern}), S(c.supplied)),
               c.result)
         << c.pattern;
   }
+}
+
+// unicode_vectors: a composed é is not an e and an accent.
+TEST(Strategies, UnicodeVectors) {
+  const char* const composed = "\xC3\xA9";
+  const std::string decomposed = "e\xCC\x81";
+  EXPECT_FALSE(Matches("STRING", "EQUALS", {composed}, decomposed));
+  EXPECT_TRUE(Matches("STRING", "NOT_EQUALS", {composed}, decomposed));
+  EXPECT_FALSE(Matches("STRING", "ENDS_WITH", {composed}, "caf" + decomposed));
+  EXPECT_TRUE(Matches("STRING", "STARTS_WITH", {"e"}, decomposed));
+  EXPECT_TRUE(Matches("STRING", "INCLUDES", {"\xCC\x81"}, decomposed));
 }
 
 TEST(Strategies, DatesThatDoNotExist) {
@@ -152,6 +173,37 @@ TEST(Strategies, UnknownTypesAndNullFieldsNeverFail) {
                                              {{"userkey", {false, {"orm"}}}}, now);
   ASSERT_TRUE(by_percentage);
   EXPECT_EQ(by_percentage->strategy->id, "c");
+}
+
+// rollout-strategies.yaml mixed_regex_vectors, with the values in both orders.
+TEST(Strategies, AnInvalidPatternAmongTheValues) {
+  for (const char* const invalid : {"a++", "(", "[z-a]"}) {
+    for (const json& values : {json::array({invalid, "^orm$"}),
+                               json::array({"^orm$", invalid})}) {
+      EXPECT_TRUE(Matches("STRING", "REGEX", values, std::string("orm")))
+          << values;
+      EXPECT_FALSE(Matches("STRING", "REGEX", values, std::string("ling")))
+          << values;
+    }
+  }
+}
+
+// rollout-strategies.yaml mixed_ip_vectors, with the values in both orders.
+TEST(Strategies, AnInvalidIpBlockAmongTheValues) {
+  for (const char* const invalid : {"2001:db8::/32", "10.0.0.0/33", "kwong"}) {
+    for (const json& values : {json::array({invalid, "10.0.0.0/8"}),
+                               json::array({"10.0.0.0/8", invalid})}) {
+      SCOPED_TRACE(values.dump());
+      const auto matches = [&values](const char* conditional, const char* ip) {
+        return Matches("IP_ADDRESS", conditional, values, std::string(ip));
+      };
+      EXPECT_TRUE(matches("EQUALS", "10.1.1.1"));
+      EXPECT_TRUE(matches("INCLUDES", "10.1.1.1"));
+      EXPECT_FALSE(matches("EQUALS", "8.8.8.8"));
+      EXPECT_FALSE(matches("NOT_EQUALS", "8.8.8.8"));
+      EXPECT_FALSE(matches("EXCLUDES", "8.8.8.8"));
+    }
+  }
 }
 
 // A malformed attribute must not be dropped, or the strategy would match more.

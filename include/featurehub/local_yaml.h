@@ -35,7 +35,7 @@ class LocalYamlFeatureStore : public FeatureStore {
  public:
   explicit LocalYamlFeatureStore(std::string filename = "",
                                  LogHandler log = nullptr);
-  absl::Status Attach(FeatureRepository& repository) override;
+  absl::Status Attach(const FeatureStoreTarget& target) override;
 
  private:
   std::string filename_;

@@ -11,19 +11,60 @@
 namespace featurehub {
 namespace {
 
+bool SameStrategies(const FeatureState& a, const FeatureState& b) {
+  const auto same_attribute = [](const StrategyAttribute& x,
+                                 const StrategyAttribute& y) {
+    return x.conditional == y.conditional && x.field_name == y.field_name &&
+           x.type == y.type && x.values == y.values;
+  };
+  return std::equal(
+      a.strategies.begin(), a.strategies.end(), b.strategies.begin(),
+      b.strategies.end(),
+      [&](const RolloutStrategy& x, const RolloutStrategy& y) {
+        return x.id == y.id && x.value == y.value &&
+               x.percentage == y.percentage &&
+               x.percentage_attributes == y.percentage_attributes &&
+               std::equal(x.attributes.begin(), x.attributes.end(),
+                          y.attributes.begin(), y.attributes.end(),
+                          same_attribute);
+      });
+}
+
 // A feature's id never changes, so one with the same key and another id is
 // another feature: the old one was deleted, and a new one made with its key.
 bool Replaces(const FeatureState& incoming, const FeatureState& held,
-              bool from_feature_hub_full_set) {
-  if (from_feature_hub_full_set && !incoming.id.empty() && !held.id.empty() &&
+              bool from_source_full_set) {
+  if (from_source_full_set && !incoming.id.empty() && !held.id.empty() &&
       incoming.id != held.id) {
     return true;
   }
   if (incoming.version != held.version) return incoming.version > held.version;
-  // At the same version, the context or the source may have changed.
+  // At the same version, the context or the source may have changed. Renaming a
+  // feature gives it no new version.
   return incoming.value != held.value ||
          incoming.strategy_id != held.strategy_id || incoming.id != held.id ||
-         incoming.type != held.type;
+         incoming.key != held.key || incoming.type != held.type ||
+         incoming.locked != held.locked || !SameStrategies(incoming, held);
+}
+
+// Whether to tell listeners that a feature was replaced. Another context's
+// value is expected to differ, and is not a change to the feature.
+bool IsChange(const FeatureState& now, const FeatureState& before,
+              bool same_context) {
+  if (&now == &before) return false;
+  return now.version != before.version || now.id != before.id ||
+         now.type != before.type || now.locked != before.locked ||
+         !SameStrategies(now, before) ||
+         (same_context && (now.value != before.value ||
+                           now.strategy_id != before.strategy_id));
+}
+
+// The feature with an id, or end() if there is none or the id is "".
+template <typename Features>
+auto FindId(Features& features, const std::string& id) {
+  return std::find_if(features.begin(), features.end(), [&id](const auto& entry) {
+    return !id.empty() && entry.second->id == id;
+  });
 }
 
 }  // namespace
@@ -161,18 +202,75 @@ FeatureRepository::~FeatureRepository() = default;
 NotifyResult FeatureRepository::NotifyFeatures(
     const nlohmann::json& features, FeatureSource source,
     std::optional<uint64_t> generation) {
-  Impl& r = *impl_;
+  return impl_->NotifySet(features,
+                          source == FeatureSource::kFeatureHub
+                              ? Impl::SetKind::kFeatureHub
+                              : Impl::SetKind::kStore,
+                          generation, std::nullopt);
+}
+
+bool FeatureRepository::Impl::NotifyStored(const nlohmann::json& features,
+                                           uint64_t number) {
+  return NotifySet(features, SetKind::kStore, std::nullopt, number) ==
+         NotifyResult::kApplied;
+}
+
+void FeatureRepository::Impl::ReplaceWithStored(
+    const nlohmann::json& features) {
+  NotifySet(features, SetKind::kOnlySource, std::nullopt, std::nullopt);
+}
+
+std::vector<std::pair<std::string, int64_t>>
+FeatureRepository::Impl::IdsAndVersions() const {
+  const std::lock_guard<std::mutex> lock(mutex_);
+  std::vector<std::pair<std::string, int64_t>> result;
+  result.reserve(features_.size());
+  for (const auto& [key, feature] : features_) {
+    result.emplace_back(feature->id, feature->version);
+  }
+  return result;
+}
+
+int FeatureRepository::Impl::AddRawUpdateListener(RawUpdateListener listener,
+                                                  uint64_t* number) {
+  const std::lock_guard<std::mutex> lock(mutex_);
+  *number = updates_;
+  raw_listeners_[next_listener_] = std::move(listener);
+  return next_listener_++;
+}
+
+void FeatureRepository::Impl::RemoveRawUpdateListener(int id) {
+  const std::lock_guard<std::mutex> lock(mutex_);
+  raw_listeners_.erase(id);
+}
+
+void FeatureRepository::Impl::PublishRaw(RawUpdate::Kind kind,
+                                         const nlohmann::json& payload) {
+  ++updates_;
+  if (raw_listeners_.empty()) return;
+  const RawUpdate update{kind, payload, updates_};
+  for (const auto& [id, listener] : raw_listeners_) listener(update);
+}
+
+NotifyResult FeatureRepository::Impl::NotifySet(
+    const nlohmann::json& features, SetKind kind,
+    std::optional<uint64_t> generation, std::optional<uint64_t> after_update) {
+  Impl& r = *this;
   if (!features.is_array()) {
     r.Log(LogLevel::kError, "ignored a set of features that is not a list");
     return NotifyResult::kInvalid;
   }
   // A set can hold a key twice, from two environments: the highest version is
-  // taken, or the last of those with the same one.
+  // taken, or the last of those with the same one. A store's is one
+  // environment's, and has a feature made again after the one it replaced.
   std::map<std::string, FeatureState> incoming;
+  std::vector<FeatureState> stored;  // every one of a store's
   for (const nlohmann::json& json : features) {
     if (auto feature = FeatureState::FromJson(json)) {
+      if (kind == SetKind::kStore) stored.push_back(*feature);
       const auto it = incoming.find(feature->key);
-      if (it == incoming.end() || feature->version >= it->second.version) {
+      if (it == incoming.end() || kind != SetKind::kFeatureHub ||
+          feature->version >= it->second.version) {
         incoming[feature->key] = *std::move(feature);
       }
     } else {
@@ -180,25 +278,71 @@ NotifyResult FeatureRepository::NotifyFeatures(
     }
   }
 
-  const bool from_feature_hub = source == FeatureSource::kFeatureHub;
   {
     const std::lock_guard<std::mutex> lock(r.mutex_);
-    if (r.Superseded(generation)) return NotifyResult::kSuperseded;
+    if (r.Superseded(generation) || (after_update && *after_update != updates_)) {
+      return NotifyResult::kSuperseded;
+    }
+    if (kind == SetKind::kFeatureHub) {
+      r.PublishRaw(RawUpdate::Kind::kFeatures, features);
+    }
     Impl::Features updated;
     std::vector<std::string> changed;
+    std::set<std::string> kept_ids;
+    if (kind == SetKind::kStore &&
+        r.source_generation_ == r.context_.generation) {
+      // Once FeatureHub has sent its features, a store's copy with the same
+      // version and another key or type is out of date. The one held stays: a
+      // renamed one whatever else the store has under its new key.
+      for (const FeatureState& copy : stored) {
+        const auto held = FindId(r.features_, copy.id);
+        if (held == r.features_.end() ||
+            held->second->version != copy.version) {
+          continue;
+        }
+        const bool renamed = held->first != copy.key;
+        if (renamed || (held->second->type != copy.type &&
+                        incoming.at(copy.key).id == copy.id)) {
+          updated[held->first] = held->second;
+          kept_ids.insert(copy.id);
+        }
+      }
+    }
+    const Impl::Features kept_features = updated;
     for (auto& [key, feature] : incoming) {
+      if (kept_ids.count(feature.id) > 0 || kept_features.count(key) > 0) {
+        continue;
+      }
       const auto held = r.features_.find(key);
+      // A store's set may be from before a feature was renamed: then that one
+      // stays under the key it has.
+      if (const auto renamed = kind == SetKind::kStore
+                                   ? FindId(r.features_, feature.id)
+                                   : r.features_.end();
+          renamed != r.features_.end() && renamed->first != key &&
+          (!Replaces(feature, *renamed->second, false) ||
+           (held != r.features_.end() &&
+            !Replaces(feature, *held->second, false)))) {
+        for (const auto& kept : {renamed, held}) {
+          if (kept != r.features_.end() &&
+              (kept->first == key || incoming.count(kept->first) == 0)) {
+            updated[kept->first] = kept->second;
+          }
+        }
+        continue;
+      }
       updated[key] =
-          held != r.features_.end() &&
-                  !Replaces(feature, *held->second, from_feature_hub)
+          held != r.features_.end() && kind != SetKind::kOnlySource &&
+                  !Replaces(feature, *held->second,
+                            kind == SetKind::kFeatureHub)
               ? held->second
               : std::make_shared<const FeatureState>(std::move(feature));
     }
+    const bool same_context = r.held_generation_ == r.context_.generation;
     for (const auto& [key, feature] : updated) {
       const auto held = r.features_.find(key);
       if (held == r.features_.end() ||
-          held->second->version != feature->version ||
-          held->second->id != feature->id) {
+          IsChange(*feature, *held->second, same_context)) {
         changed.push_back(key);
       }
     }
@@ -211,6 +355,9 @@ NotifyResult FeatureRepository::NotifyFeatures(
     r.received_features_ = true;
     r.held_generation_ = r.context_.generation;
     r.held_header_ = r.context_.header;
+    if (kind == SetKind::kFeatureHub) {
+      r.source_generation_ = r.context_.generation;
+    }
     if (!first) r.PostFeaturesChanged(std::move(changed));
     if (r.readiness_ != Readiness::kFailed) {
       const bool stale = r.StoppedLocked();
@@ -242,17 +389,26 @@ NotifyResult FeatureRepository::NotifyFeature(
         r.held_generation_ != r.context_.generation) {
       return NotifyResult::kSuperseded;
     }
+    r.PublishRaw(RawUpdate::Kind::kFeature, json);
     const std::string key = feature->key;
     const auto held = r.features_.find(key);
-    if (held != r.features_.end() &&
-        !Replaces(*feature, *held->second, false)) {
-      return NotifyResult::kApplied;
+    const auto same_id = FindId(r.features_, feature->id);
+    for (const auto& before : {held, same_id}) {
+      if (before != r.features_.end() &&
+          !Replaces(*feature, *before->second, false)) {
+        return NotifyResult::kApplied;
+      }
     }
-    const bool changed = held == r.features_.end() ||
-                         held->second->version != feature->version ||
-                         held->second->id != feature->id;
+    std::vector<std::string> changed;
+    if (same_id != r.features_.end() && same_id != held) {  // renamed
+      changed.push_back(same_id->first);
+      r.features_.erase(same_id);
+    }
+    if (held == r.features_.end() || IsChange(*feature, *held->second, true)) {
+      changed.push_back(key);
+    }
     r.features_[key] = std::make_shared<const FeatureState>(*std::move(feature));
-    if (changed && r.received_features_) r.PostFeaturesChanged({key});
+    if (r.received_features_) r.PostFeaturesChanged(std::move(changed));
   }
   r.Drain();
   return NotifyResult::kApplied;
@@ -278,12 +434,16 @@ NotifyResult FeatureRepository::NotifyDeleteFeature(
         r.held_generation_ != r.context_.generation) {
       return NotifyResult::kSuperseded;
     }
-    const auto it = std::find_if(
-        r.features_.begin(), r.features_.end(), [&](const auto& entry) {
-          // One with the key and another id was made since.
-          return id.empty() ? entry.first == key : entry.second->id == id;
-        });
-    if (it == r.features_.end()) return NotifyResult::kApplied;
+    r.PublishRaw(RawUpdate::Kind::kDelete, json);
+    // By its id, as it may have been renamed since.
+    auto it = FindId(r.features_, id);
+    if (it == r.features_.end()) {
+      it = r.features_.find(key);
+      // One with the key and another id was made since.
+      if (it == r.features_.end() || (!id.empty() && !it->second->id.empty())) {
+        return NotifyResult::kApplied;
+      }
+    }
     const std::string deleted = it->first;
     r.features_.erase(it);
     if (r.received_features_) r.PostFeaturesChanged({deleted});
@@ -292,15 +452,23 @@ NotifyResult FeatureRepository::NotifyDeleteFeature(
   return NotifyResult::kApplied;
 }
 
-void FeatureRepository::NotifyBye() {
+NotifyResult FeatureRepository::NotifyBye(
+    std::optional<uint64_t> generation) {
+  {
+    const std::lock_guard<std::mutex> lock(impl_->mutex_);
+    if (impl_->Superseded(generation)) return NotifyResult::kSuperseded;
+  }
   impl_->Log(LogLevel::kDebug, "the connection ended, and will be made again");
+  return NotifyResult::kApplied;
 }
 
-void FeatureRepository::NotifyFailure(std::string message) {
+NotifyResult FeatureRepository::NotifyFailure(
+    std::string message, std::optional<uint64_t> generation) {
   Impl& r = *impl_;
   {
     const std::lock_guard<std::mutex> lock(r.mutex_);
-    if (r.connection_failed_) return;
+    if (r.Superseded(generation)) return NotifyResult::kSuperseded;
+    if (r.connection_failed_) return NotifyResult::kApplied;
     r.connection_failed_ = true;
     r.KeepHeldContext();
     r.failure_message_ = message;
@@ -315,13 +483,16 @@ void FeatureRepository::NotifyFailure(std::string message) {
   r.Log(LogLevel::kError,
         absl::StrCat("the connection has stopped for good: ", message));
   r.Drain();
+  return NotifyResult::kApplied;
 }
 
-void FeatureRepository::MarkEnvironmentStale() {
+NotifyResult FeatureRepository::MarkEnvironmentStale(
+    std::optional<uint64_t> generation) {
   Impl& r = *impl_;
   {
     const std::lock_guard<std::mutex> lock(r.mutex_);
-    if (r.environment_stale_) return;
+    if (r.Superseded(generation)) return NotifyResult::kSuperseded;
+    if (r.environment_stale_) return NotifyResult::kApplied;
     r.environment_stale_ = true;
     r.KeepHeldContext();
     if (r.readiness_ == Readiness::kReady) r.SetReadiness(Readiness::kStale);
@@ -331,6 +502,7 @@ void FeatureRepository::MarkEnvironmentStale() {
   r.Log(LogLevel::kWarning,
         "the environment is stale: its features will not be updated again");
   r.Drain();
+  return NotifyResult::kApplied;
 }
 
 Readiness FeatureRepository::readiness() const {

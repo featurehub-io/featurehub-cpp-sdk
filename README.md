@@ -5,11 +5,13 @@ A [FeatureHub](https://featurehub.io) provider for the
 features through OpenFeature; there is no separate FeatureHub client API.
 
 - Streaming (server-sent events), active polling and passive polling
-- Client-evaluated and server-evaluated API keys
+- Client-evaluated API keys, for any number of users, and server-evaluated ones,
+  for one user
 - Rollout strategies evaluated locally, giving the same results as FeatureHub's
   other SDKs
 - Change events, interceptors, feature stores, custom transports
 - Updating features from code
+- Optional Redis and Memcache stores, which share features between processes
 - An optional local YAML file, for development and tests
 
 It needs C++17, libcurl 7.68 or later, and Linux or macOS.
@@ -74,6 +76,9 @@ downloaded and built, unless your project already defines the target
 `openfeature::sdk`.
 
 Set `FEATUREHUB_LOCAL_YAML` to `OFF` to leave out the YAML library and yaml-cpp.
+Set `FEATUREHUB_REDIS` or `FEATUREHUB_MEMCACHE` to `ON`, before
+`FetchContent_MakeAvailable`, for `featurehub::redis` (which uses hiredis) or
+`featurehub::memcache`.
 
 ### Bazel
 
@@ -96,21 +101,25 @@ git_override(
 )
 ```
 
-Depend on `@featurehub_openfeature//:openfeature`, and
-`@featurehub_openfeature//:local_yaml` for the YAML file. Build with
+Depend on `@featurehub_openfeature//:openfeature`. The YAML file and the stores
+are `:local_yaml`, `:redis` and `:memcache` in the same package. Build with
 `--cxxopt=-std=c++17` or later.
 
 ## Which API key
 
 A **client-evaluated** key (it contains a `*`) sends every feature's rollout
 strategies to the provider, which evaluates each flag for the context it is read
-with. Use one wherever a process serves many users.
+with. A server that handles requests for many users needs one.
 
-With a **server-evaluated** key, FeatureHub evaluates the features, and the
-provider holds them for one context at a time. Reading a flag for another
-context fetches that context's features and waits for them. It suits a process
-that acts for one user, such as a desktop application. `SetContext` fetches a
-context's features ahead of time, or asks again after a failure.
+A **server-evaluated** key is for one user, one provider and one context, never
+more. FeatureHub evaluates the features for that user, so it suits a process that
+acts for one, such as a desktop application. If another user signs in, shut the
+provider down and create a new one.
+
+The user's own attributes can change, such as when they upgrade their plan. Call
+`SetContext` with the new ones, which fetches the features again and waits for
+them. It also asks again after a failure. Reading a flag with the new attributes
+fetches them too.
 
 ## Streaming or polling
 
@@ -167,6 +176,9 @@ The targeting key becomes FeatureHub's `userkey`. Attribute names are
 case-insensitive. Values can be strings, numbers, booleans, times
 (`std::chrono::system_clock::time_point` or `absl::Time`), or lists of those. A
 structure, or a type the provider does not know, gives `INVALID_CONTEXT`.
+
+Reading flags with a different user's context each time needs a client-evaluated
+key. A server-evaluated key is for [one user](#which-api-key).
 
 ## What a resolution returns
 
@@ -257,12 +269,74 @@ The interceptor overrides the values of features FeatureHub has. The store
 creates the features themselves, so with both, and no Edge URL or API key, the
 provider works without FeatureHub.
 
+## Sharing features between processes
+
+With a Redis or Memcache store, the processes that use an environment share its
+features. A process starts with the stored features, before FeatureHub answers,
+and gets the updates that others write even if its own connection fails.
+
+```cpp
+#include "featurehub/redis_store.h"
+
+featurehub::RedisStoreOptions redis;
+redis.host = "redis.internal";
+redis.password = "...";
+auto store = featurehub::RedisFeatureStore::Create(redis);
+if (store.ok()) options.stores.push_back(*store);
+```
+
+```cpp
+#include "featurehub/memcache_store.h"
+
+featurehub::MemcacheStoreOptions memcache;
+memcache.host = "memcache.internal";
+auto store = featurehub::MemcacheFeatureStore::Create(memcache);
+if (store.ok()) options.stores.push_back(*store);
+```
+
+- They need a client-evaluated API key: features evaluated for one user cannot be
+  shared.
+- FeatureHub's other SDKs use the same format, so processes in several languages
+  can share a store. Give them all the same `prefix`.
+- Updates are written as they arrive. What other processes have written is read
+  every 5 minutes, or `refresh_interval`.
+- If the server is out of reach, the store logs it, carries on without, and tries
+  again.
+- Redis Cluster is not supported. For TLS or a Unix socket, `redis.connect`
+  returns a connection you have made with hiredis.
+- Memcache's largest item, 1 MB unless you raise it with `-I`, has to hold all of
+  the features. TLS and SASL are not supported.
+- A store works for one registered provider at a time, and has a thread of its
+  own: a process that forks has to register its provider after it does.
+
+### Without connecting to FeatureHub
+
+```cpp
+options.read_only = true;
+```
+
+A read-only provider gets its features from its Redis or Memcache store alone. It
+never connects to FeatureHub and never writes to the store, so in Redis a user
+that can only run `GET` and `MGET` is enough. It looks for changes every 5
+seconds, or `refresh_interval`.
+
+**Some other process has to keep the store up to date**: one that uses the same
+store without `read_only`, for the same environment and prefix. Without one, the
+provider is not ready, or keeps the features it last read.
+
+It still needs the client-evaluated `api_key` (or `FEATUREHUB_CLIENT_API_KEY`), in
+its full form, `default/<environment id>/<key>`, to find the environment's
+features. The key is not sent anywhere.
+
 ## Other sources of features
 
 A `FeatureStore` (`featurehub/store.h`) gives the provider features before it
 connects. A `transport_factory` (`featurehub/transport.h`) replaces the
 connection altogether: a `Transport` gives the features it receives to the
-`FeatureRepository`.
+`FeatureRepository`. If `send_context` is set, it should also give the
+`generation` of the context they were fetched for. Features or failures that
+arrive after the context has changed are then ignored. Otherwise they would be
+taken for the new context's.
 
 ## Updating features
 
@@ -285,8 +359,8 @@ unlock.
 ## Not supported
 
 - OpenFeature tracking: the C++ SDK has none.
-- Redis and Memcache stores, reading features from your own server's snapshot
-  endpoint, and more than one API key, which some other FeatureHub SDKs have.
+- Reading features from your own server's snapshot endpoint, and more than one
+  API key, which some other FeatureHub SDKs have.
 - Windows, which is untested.
 
 `REGEX` conditions follow JavaScript's rules, on PCRE2. A lookbehind of unlimited
@@ -295,7 +369,7 @@ length, such as `(?<=a+)`, and inline modifiers such as `(?i:a)` never match.
 ## Example
 
 [`examples/todo-server`](examples/todo-server) is an HTTP server that evaluates
-features for each request's user:
+features for each request's user, so it needs a client-evaluated key:
 
 ```shell
 cmake -S . -B build && cmake --build build -j 8
@@ -314,7 +388,16 @@ ctest --test-dir build -j 8 --output-on-failure
 Add `-DFEATUREHUB_SANITIZE=address,undefined` or `-DFEATUREHUB_SANITIZE=thread`
 for the sanitizers. `bazel test //...` runs the same tests.
 
+CI builds on Linux only. Before pushing, run the same build in Docker, on the
+current Ubuntu LTS image:
+
+```shell
+scripts/linux-build.sh                     # GCC
+scripts/linux-build.sh address,undefined   # Clang, with these sanitizers
+scripts/linux-build.sh thread
+```
+
 The behaviour is specified in
 [featurehub-sdk-docs](https://github.com/featurehub-io/featurehub-sdk-docs).
-`test/fixtures/typescript_golden.json` is a copy of its conformance suite, and
-must stay identical to it.
+The files in `test/fixtures` are copies of its conformance suites, and must stay
+identical to them.
