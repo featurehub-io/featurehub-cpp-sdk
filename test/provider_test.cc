@@ -343,9 +343,9 @@ TEST(Provider, ShuttingDownWhileWaiting) {
     s.repository->NotifyFeatures(json::array({Feature("1", "kwong", 1, "STRING", "pastry")}));
   };
   const auto provider = Make(options);
-  ASSERT_TRUE(provider->Init(User("ling")).ok());
+  ASSERT_TRUE(provider->Init(Eating("char-siu")).ok());
   std::thread reader([&provider] {
-    EXPECT_EQ(Read(*provider, "kwong", User("orm")), "always wonder");
+    EXPECT_EQ(Read(*provider, "kwong", Eating("mango")), "always wonder");
   });
   ASSERT_TRUE(Eventually([&] { return source.context_changes == 1; }));
   const auto start = std::chrono::steady_clock::now();
@@ -364,9 +364,9 @@ TEST(Provider, AContextChangeWhileTheTransportStarts) {
   std::thread setter;
   source.on_start = [&](FakeSource& s) {
     setter = std::thread(
-        [&] { EXPECT_TRUE(provider->SetContext(User("orm")).ok()); });
+        [&] { EXPECT_TRUE(provider->SetContext(Eating("mango")).ok()); });
     EXPECT_TRUE(Eventually([&] {
-      return s.repository->CurrentContext().header == "userkey=orm";
+      return s.repository->CurrentContext().header == SnackHeader("mango");
     }));
     std::this_thread::sleep_for(50ms);  // it has looked for the transport
   };
@@ -375,7 +375,7 @@ TEST(Provider, AContextChangeWhileTheTransportStarts) {
         json::array({Feature("1", "kwong", 1, "STRING", "pastry")}));
   };
   provider = Make(options);
-  EXPECT_TRUE(provider->Init(User("ling")).ok());
+  EXPECT_TRUE(provider->Init(Eating("char-siu")).ok());
   setter.join();
   EXPECT_EQ(source.context_changes, 1);
 }
@@ -397,7 +397,7 @@ TEST(Provider, AContextChangeWhileInitReturns) {
         while (starting) std::this_thread::yield();
         std::this_thread::sleep_for(1ms);  // Init is waiting
         s.repository->NotifyFeatures(features);
-        EXPECT_TRUE(provider->SetContext(User("orm")).ok());
+        EXPECT_TRUE(provider->SetContext(Eating("mango")).ok());
       });
       starting = false;
     };
@@ -407,7 +407,7 @@ TEST(Provider, AContextChangeWhileInitReturns) {
     };
     provider = Make(options);
     EventLog log(*provider);
-    const absl::Status status = provider->Init(User("ling"));
+    const absl::Status status = provider->Init(Eating("char-siu"));
     setter.join();
     ASSERT_TRUE(status.ok()) << status << ", try " << i;
     ASSERT_EQ(log.events().at(0), "READY");
@@ -416,13 +416,13 @@ TEST(Provider, AContextChangeWhileInitReturns) {
 
 // The first context's features arrive, the context changes at once, and then
 // the source stops for good.
-TEST(Provider, StoppingAfterAContextChangeKeepsWhoseFeaturesAreHeld) {
+TEST(Provider, StoppingAfterAContextChangeKeepsWhichFeaturesAreHeld) {
   FakeSource source;
   ProviderOptions options = FakeOptions(source);
   options.send_context = true;
   source.on_start = [](FakeSource& s) {
     s.repository->NotifyFeatures(
-        json::array({Feature("1", "who", 1, "STRING", "ling")}));
+        json::array({Feature("1", "who", 1, "STRING", "char-siu")}));
   };
   source.on_context = [](FakeSource& s) { s.repository->NotifyFailure("juad"); };
   const auto provider = Make(options);
@@ -430,12 +430,12 @@ TEST(Provider, StoppingAfterAContextChangeKeepsWhoseFeaturesAreHeld) {
   provider->AddEventListener([&](const ProviderEvent&) {
     if (changed) return;
     changed = true;
-    EXPECT_FALSE(provider->SetContext(User("orm")).ok());
+    EXPECT_FALSE(provider->SetContext(Eating("mango")).ok());
   });
-  ASSERT_TRUE(provider->Init(User("ling")).ok());
+  ASSERT_TRUE(provider->Init(Eating("char-siu")).ok());
   ASSERT_TRUE(changed);
-  EXPECT_EQ(Read(*provider, "who", User("orm")), "always wonder");
-  EXPECT_EQ(Read(*provider, "who", User("ling")), "ling");
+  EXPECT_EQ(Read(*provider, "who", Eating("mango")), "always wonder");
+  EXPECT_EQ(Read(*provider, "who", Eating("char-siu")), "char-siu");
 }
 
 TEST(Provider, ShuttingDownFromAListener) {
@@ -642,8 +642,8 @@ TEST(Provider, DoesNotReportAnotherContextsValues) {
   options.send_context = true;
   const auto provider = Make(options);
   EventLog log(*provider);
-  ASSERT_TRUE(provider->Init(User("ling")).ok());
-  EXPECT_EQ(Read(*provider, "who", User("orm")), "userkey=orm");
+  ASSERT_TRUE(provider->Init(Eating("char-siu")).ok());
+  EXPECT_EQ(Read(*provider, "who", Eating("mango")), SnackHeader("mango"));
   EXPECT_THAT(log.AtLeast(1), ElementsAre("READY"));
 }
 
@@ -674,14 +674,14 @@ TEST(Provider, ATransportThatThrows) {
       return std::make_unique<Throwing>(target.repository);
     };
     const auto provider = Make(options);
-    ASSERT_TRUE(provider->Init(User("ling")).ok());
+    ASSERT_TRUE(provider->Init(Eating("char-siu")).ok());
     const auto details =
-        *provider->GetStringEvaluation("kwong", "always wonder", User("ling"));
+        *provider->GetStringEvaluation("kwong", "always wonder", Eating("char-siu"));
     EXPECT_EQ(details->GetValue(), "pastry");
     EXPECT_FALSE(details->GetErrorCode());
     EXPECT_EQ(logged, 1);
     if (send_context) {
-      EXPECT_FALSE(provider->SetContext(User("orm")).ok());
+      EXPECT_FALSE(provider->SetContext(Eating("mango")).ok());
       EXPECT_EQ(logged, 2);
     }
   }
@@ -699,13 +699,13 @@ TEST(Provider, CustomTransport) {
   options.send_context = true;
   const auto provider = Make(options);
   EventLog log(*provider);
-  ASSERT_TRUE(provider->Init(User("ling")).ok());
-  EXPECT_EQ(Read(*provider, "who", User("ling")), "userkey=ling");
-  EXPECT_EQ(Read(*provider, "who", User("orm")), "userkey=orm");
+  ASSERT_TRUE(provider->Init(Eating("char-siu")).ok());
+  EXPECT_EQ(Read(*provider, "who", Eating("char-siu")), SnackHeader("char-siu"));
+  EXPECT_EQ(Read(*provider, "who", Eating("mango")), SnackHeader("mango"));
   source.repository->NotifyFeature(Feature("1", "who", 2, "STRING", "pushed"));
-  EXPECT_EQ(Read(*provider, "who", User("orm")), "pushed");
+  EXPECT_EQ(Read(*provider, "who", Eating("mango")), "pushed");
   source.repository->NotifyBye();
-  EXPECT_EQ(Read(*provider, "who", User("orm")), "pushed");
+  EXPECT_EQ(Read(*provider, "who", Eating("mango")), "pushed");
   EXPECT_THAT(log.AtLeast(2), ElementsAre("READY", "CHANGED who"));
 }
 
@@ -757,13 +757,13 @@ TEST(Provider, AskingAgainWhenOnlyAStoreHasAnswered) {
   ProviderOptions options = PollingOptions(server, 0ms, kServerKey);
   options.stores = {std::make_shared<Store>()};
   const auto provider = Make(options);
-  ASSERT_TRUE(provider->Init(User("ling")).ok());
+  ASSERT_TRUE(provider->Init(Eating("char-siu")).ok());
   ASSERT_TRUE(Eventually([&] { return server.request_count() == 1; }));
   std::this_thread::sleep_for(100ms);
-  EXPECT_EQ(Read(*provider, "kwong", User("ling")), "stored");
-  EXPECT_TRUE(provider->SetContext(User("ling")).ok());
+  EXPECT_EQ(Read(*provider, "kwong", Eating("char-siu")), "stored");
+  EXPECT_TRUE(provider->SetContext(Eating("char-siu")).ok());
   EXPECT_TRUE(Eventually(
-      [&] { return Read(*provider, "kwong", User("ling")) == "pastry"; }));
+      [&] { return Read(*provider, "kwong", Eating("char-siu")) == "pastry"; }));
   EXPECT_EQ(server.request_count(), 2);
 }
 
@@ -782,9 +782,9 @@ TEST(Provider, AStoreAnswersAContextChange) {
   ProviderOptions options = FakeOptions(source);
   options.send_context = true;
   const auto provider = Make(options);
-  ASSERT_TRUE(provider->Init(User("ling")).ok());
+  ASSERT_TRUE(provider->Init(Eating("char-siu")).ok());
   const auto start = std::chrono::steady_clock::now();
-  EXPECT_EQ(Read(*provider, "kwong", User("orm")), "stored");
+  EXPECT_EQ(Read(*provider, "kwong", Eating("mango")), "stored");
   EXPECT_LT(std::chrono::steady_clock::now() - start, 1s);
 }
 

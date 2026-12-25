@@ -32,6 +32,10 @@ class ContextChangeTest : public ::testing::TestWithParam<ConnectMode> {
                        : PollingOptions(server, 0ms, kServerKey, GetParam());
   }
 
+  static internal::Attributes Attributes(const std::string& snack) {
+    return *internal::MapEvaluationContext(Eating(snack));
+  }
+
   static std::unique_ptr<Transport> MakeTransport(
       const TestServer& server, std::shared_ptr<FeatureRepository> repository) {
     TransportTarget target = internal::ResolveConfig(Options(server))->target;
@@ -40,7 +44,7 @@ class ContextChangeTest : public ::testing::TestWithParam<ConnectMode> {
     return std::make_unique<internal::PollingTransport>(target);
   }
 
-  // The feature "who", for the request's user.
+  // The feature "who", whose value is the context it was asked for with.
   static void SendWho(const Request& request, Reply& r) {
     const json features = json::array(
         {Feature("1", "who", 1, "STRING", request.Header("x-featurehub"))});
@@ -61,23 +65,23 @@ TEST_P(ContextChangeTest, TheHeaderAndShaAreOneContexts) {
   const auto repository = std::make_shared<FeatureRepository>();
   const auto transport = MakeTransport(server, repository);
   // A request that is being made can still go out until the transport is told.
-  const auto change = [&](const std::string& user, milliseconds untold) {
-    repository->impl().ChangeContext({{"userkey", {false, {user}}}});
+  const auto change = [&](const std::string& snack, milliseconds untold) {
+    repository->impl().ChangeContext(Attributes(snack));
     std::this_thread::sleep_for(untold);
     transport->ContextChanged();
   };
-  repository->impl().ChangeContext({{"userkey", {false, {"fiona"}}}});
+  repository->impl().ChangeContext(Attributes("pastry"));
   transport->Start();
   for (int round = 0; round < 3; ++round) {
     for (int gap = 0; gap <= 30; ++gap) {
       const std::string n = std::to_string(round * 100 + gap);
-      change("ling" + n, 0ms);
+      change("char-siu" + n, 0ms);
       std::this_thread::sleep_for(milliseconds(gap));
-      change("orm" + n, milliseconds(round * 2));
+      change("mango" + n, milliseconds(round * 2));
       ASSERT_TRUE(repository->impl().WaitForFeatures(
           std::chrono::steady_clock::now() + 5s));
       EXPECT_EQ(repository->impl().Evaluate("who", {}, {}).value,
-                "userkey=orm" + n);
+                SnackHeader("mango" + n));
     }
   }
   transport->Close();
@@ -101,13 +105,13 @@ TEST_P(ContextChangeTest, ARejectionOfAnEarlierContextsRequest) {
       SCOPED_TRACE(static_cast<int>(answer));
       std::atomic<bool> changed{false};
       TestServer server([&](const Request& request, int, Reply& r) {
-        if (request.Header("x-featurehub") != "userkey=ling") {
+        if (request.Header("x-featurehub") != SnackHeader("char-siu")) {
           return rejected_too ? r.Send(403) : SendWho(request, r);
         }
         Eventually([&changed] { return changed.load(); });
         if (answer == Answer::kRejected) return r.Send(403);
         const json features =
-            json::array({Feature("1", "who", 1, "STRING", "ling")});
+            json::array({Feature("1", "who", 1, "STRING", "char-siu")});
         if (!Streaming()) {
           return r.Send(236, answer == Answer::kStale ? "" : Body(features));
         }
@@ -122,10 +126,10 @@ TEST_P(ContextChangeTest, ARejectionOfAnEarlierContextsRequest) {
       const auto repository = std::make_shared<FeatureRepository>();
       const auto transport = MakeTransport(server, repository);
       FeatureRepository::Impl& impl = repository->impl();
-      impl.ChangeContext({{"userkey", {false, {"ling"}}}});
+      impl.ChangeContext(Attributes("char-siu"));
       transport->Start();
       ASSERT_TRUE(Eventually([&] { return server.request_count() == 1; }));
-      impl.ChangeContext({{"userkey", {false, {"orm"}}}});
+      impl.ChangeContext(Attributes("mango"));
       changed = true;
       std::this_thread::sleep_for(100ms);  // for it to have arrived
       if (!rejected_too) {
@@ -139,9 +143,9 @@ TEST_P(ContextChangeTest, ARejectionOfAnEarlierContextsRequest) {
       EXPECT_FALSE(repository->environment_stale());
       const auto requests = server.requests();
       EXPECT_EQ(requests.size(), 2);
-      EXPECT_EQ(requests.back().Header("x-featurehub"), "userkey=orm");
+      EXPECT_EQ(requests.back().Header("x-featurehub"), SnackHeader("mango"));
       if (!rejected_too) {
-        EXPECT_EQ(impl.Evaluate("who", {}, {}).value, "userkey=orm");
+        EXPECT_EQ(impl.Evaluate("who", {}, {}).value, SnackHeader("mango"));
       }
       transport->Close();
     }
@@ -153,7 +157,7 @@ TEST_P(ContextChangeTest, HeadersSetOnTheHandleAreNotSent) {
   TestServer server(
       [](const Request& request, int, Reply& r) { SendWho(request, r); });
   const auto free_list = [](curl_slist* list) { curl_slist_free_all(list); };
-  curl_slist* list = curl_slist_append(nullptr, "x-featurehub: userkey=evil");
+  curl_slist* list = curl_slist_append(nullptr, "x-featurehub: snack=evil");
   list = curl_slist_append(list, "If-None-Match: evil");
   list = curl_slist_append(list, "Last-Event-ID: evil");
   const std::unique_ptr<curl_slist, decltype(free_list)> headers(list, free_list);
@@ -164,10 +168,10 @@ TEST_P(ContextChangeTest, HeadersSetOnTheHandleAreNotSent) {
       curl_easy_setopt(static_cast<CURL*>(curl), CURLOPT_HTTPHEADER,
                        headers.get());
     };
-    ASSERT_TRUE(Make(options)->Init(User("orm")).ok());
+    ASSERT_TRUE(Make(options)->Init(Eating("mango")).ok());
     const Request request = server.requests().back();
     EXPECT_EQ(request.Header("x-featurehub"),
-              key == kServerKey ? "userkey=orm" : "");
+              key == kServerKey ? SnackHeader("mango") : "");
     EXPECT_FALSE(request.Has("if-none-match"));
     EXPECT_FALSE(request.Has("last-event-id"));
   }

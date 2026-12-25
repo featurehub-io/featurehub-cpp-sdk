@@ -51,8 +51,8 @@ struct SourceContext {
 // or connection that a notification comes from. A transport that is sent the
 // context should always give it: anything that arrives once the context has
 // changed is then ignored, a failure included. Without it, a notification is
-// taken to be for the current context, and could give one user's features to
-// another. Leave it out if the source is not sent the context.
+// taken to be for the current context, even if it was fetched before the change.
+// Leave it out if the source is not sent the context.
 class FeatureRepository {
  public:
   using ReadinessListener = std::function<void(Readiness)>;

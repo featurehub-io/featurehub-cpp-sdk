@@ -302,16 +302,16 @@ TEST(Streaming, ServerEvaluatedContexts) {
     if (n != 2) r.Hang();  // the second is dropped
   });
   const auto provider = Make(OptionsFor(server, kServerKey));
-  ASSERT_TRUE(provider->Init(User("ling")).ok());
-  EXPECT_EQ(Read(*provider, "kwong", User("ling")), "userkey=ling");
-  EXPECT_EQ(Read(*provider, "kwong", User("orm")), "userkey=orm");
+  ASSERT_TRUE(provider->Init(Eating("char-siu")).ok());
+  EXPECT_EQ(Read(*provider, "kwong", Eating("char-siu")), SnackHeader("char-siu"));
+  EXPECT_EQ(Read(*provider, "kwong", Eating("mango")), SnackHeader("mango"));
   ASSERT_TRUE(Eventually([&] { return server.request_count() == 3; }));
   const auto requests = server.requests();
-  EXPECT_EQ(requests[0].Header("x-featurehub"), "userkey=ling");
+  EXPECT_EQ(requests[0].Header("x-featurehub"), SnackHeader("char-siu"));
   EXPECT_THAT(requests[1].target, HasSubstr("?contextSha="));
   EXPECT_NE(requests[0].target, requests[1].target);
   EXPECT_FALSE(requests[1].Has("last-event-id"));  // it was another context's
-  EXPECT_EQ(requests[2].Header("x-featurehub"), "userkey=orm");
+  EXPECT_EQ(requests[2].Header("x-featurehub"), SnackHeader("mango"));
   EXPECT_EQ(requests[2].Header("last-event-id"), "uni");
   EXPECT_FALSE(provider->connection_failed());
 }
@@ -325,9 +325,9 @@ TEST(Streaming, AContextChangeDoesNotWaitOutABackoff) {
   ProviderOptions options = OptionsFor(server, kServerKey);
   options.reconnect_policy.network_delay = 60s;
   const auto provider = Make(options);
-  ASSERT_TRUE(provider->Init(User("ling")).ok());
+  ASSERT_TRUE(provider->Init(Eating("char-siu")).ok());
   std::this_thread::sleep_for(50ms);
-  EXPECT_EQ(Read(*provider, "kwong", User("orm")), "userkey=orm");
+  EXPECT_EQ(Read(*provider, "kwong", Eating("mango")), SnackHeader("mango"));
 }
 
 TEST(Streaming, ASilentStreamIsReconnected) {

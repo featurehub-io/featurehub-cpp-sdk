@@ -31,8 +31,10 @@ class RepositoryTest : public ::testing::Test {
   bool Has(const std::string& key) {
     return repository_.impl().Evaluate(key, {}, {}).feature != nullptr;
   }
-  void ChangeContext(const std::string& user) {
-    repository_.impl().ChangeContext({{"userkey", {false, {user}}}});
+  // Always the same user, whose own attribute changes.
+  void ChangeContext(const std::string& snack) {
+    repository_.impl().ChangeContext(
+        {{"userkey", {false, {"ling"}}}, {"snack", {false, {snack}}}});
   }
 
   FeatureRepository repository_;
@@ -46,7 +48,7 @@ TEST_F(RepositoryTest, ReadinessIsBroadcastOnlyWhenItChanges) {
   repository_.NotifyFeatures(json::array({Feature("1", "ling", 2, "STRING", "tofu")}));
   EXPECT_THAT(readiness_, ElementsAre(Readiness::kReady));
   EXPECT_THAT(changes_, ElementsAre(ElementsAre("ling")));
-  ChangeContext("orm");
+  ChangeContext("mango");
   repository_.NotifyFeatures(json::array({Feature("1", "ling", 2, "STRING", "chago")}));
   EXPECT_THAT(readiness_, ElementsAre(Readiness::kReady, Readiness::kStale,
                                       Readiness::kReady));
@@ -354,7 +356,7 @@ TEST_F(RepositoryTest, FailureBeforeFeaturesIsFinal) {
 
 TEST_F(RepositoryTest, FailureDuringAContextChangeKeepsTheOldFeatures) {
   repository_.NotifyFeatures(json::array({Feature("1", "ling", 1, "STRING", "uni")}));
-  ChangeContext("orm");
+  ChangeContext("mango");
   repository_.NotifyFailure("rejected");
   EXPECT_THAT(readiness_, ElementsAre(Readiness::kReady, Readiness::kStale));
   EXPECT_TRUE(repository_.connection_failed());
@@ -367,23 +369,23 @@ TEST_F(RepositoryTest, FailureDuringAContextChangeKeepsTheOldFeatures) {
 }
 
 TEST_F(RepositoryTest, ChangingBackToTheHeldContextAsItStops) {
-  ChangeContext("ling");
+  ChangeContext("char-siu");
   repository_.NotifyFeatures(json::array({Feature("1", "f", 1, "STRING", "uni")}));
-  ChangeContext("orm");
-  ChangeContext("ling");
+  ChangeContext("mango");
+  ChangeContext("char-siu");
   EXPECT_FALSE(repository_.impl().HoldsCurrentContext());
   repository_.NotifyFailure("rejected");
   EXPECT_TRUE(repository_.impl().HoldsCurrentContext());
-  ChangeContext("orm");
+  ChangeContext("mango");
   EXPECT_FALSE(repository_.impl().HoldsCurrentContext());
-  ChangeContext("ling");
+  ChangeContext("char-siu");
   EXPECT_TRUE(repository_.impl().HoldsCurrentContext());
 }
 
 TEST_F(RepositoryTest, IgnoresFeaturesForAnEarlierContext) {
   repository_.NotifyFeatures(json::array({Feature("1", "ling", 1, "STRING", "uni")}));
   const uint64_t earlier = repository_.CurrentContext().generation;
-  ChangeContext("orm");
+  ChangeContext("mango");
   EXPECT_EQ(repository_.NotifyFeatures(json::array(), FeatureSource::kFeatureHub,
                                        earlier),
             NotifyResult::kSuperseded);
@@ -395,23 +397,23 @@ TEST_F(RepositoryTest, IgnoresFeaturesForAnEarlierContext) {
 
 // Conformance transport-late-features.
 TEST_F(RepositoryTest, IgnoresHowAnEarlierContextsRequestEnded) {
-  ChangeContext("ling");
-  const uint64_t ling = repository_.CurrentContext().generation;
-  ChangeContext("orm");
-  const uint64_t orm = repository_.CurrentContext().generation;
-  EXPECT_EQ(repository_.NotifyBye(ling), NotifyResult::kSuperseded);
-  EXPECT_EQ(repository_.NotifyFailure("rejected", ling), NotifyResult::kSuperseded);
-  EXPECT_EQ(repository_.MarkEnvironmentStale(ling), NotifyResult::kSuperseded);
+  ChangeContext("char-siu");
+  const uint64_t before = repository_.CurrentContext().generation;
+  ChangeContext("mango");
+  const uint64_t after = repository_.CurrentContext().generation;
+  EXPECT_EQ(repository_.NotifyBye(before), NotifyResult::kSuperseded);
+  EXPECT_EQ(repository_.NotifyFailure("rejected", before), NotifyResult::kSuperseded);
+  EXPECT_EQ(repository_.MarkEnvironmentStale(before), NotifyResult::kSuperseded);
   EXPECT_FALSE(repository_.connection_failed());
   EXPECT_FALSE(repository_.environment_stale());
   EXPECT_EQ(repository_.failure_message(), "");
   EXPECT_TRUE(readiness_.empty());
-  repository_.NotifyFeatures(json::array({Feature("1", "who", 1, "STRING", "orm")}),
-                             FeatureSource::kFeatureHub, orm);
-  EXPECT_EQ(Value("who"), "orm");
-  EXPECT_EQ(repository_.NotifyBye(orm), NotifyResult::kApplied);
-  EXPECT_EQ(repository_.MarkEnvironmentStale(orm), NotifyResult::kApplied);
-  EXPECT_EQ(repository_.NotifyFailure("rejected", orm), NotifyResult::kApplied);
+  repository_.NotifyFeatures(json::array({Feature("1", "who", 1, "STRING", "mango")}),
+                             FeatureSource::kFeatureHub, after);
+  EXPECT_EQ(Value("who"), "mango");
+  EXPECT_EQ(repository_.NotifyBye(after), NotifyResult::kApplied);
+  EXPECT_EQ(repository_.MarkEnvironmentStale(after), NotifyResult::kApplied);
+  EXPECT_EQ(repository_.NotifyFailure("rejected", after), NotifyResult::kApplied);
   EXPECT_TRUE(repository_.connection_failed());
   EXPECT_TRUE(repository_.environment_stale());
 }
@@ -434,11 +436,12 @@ TEST(Repository, LateFeaturesWhileTheContextChanges) {
     });
   }
   for (int i = 0; i < 1000; ++i) {
-    const std::string user = "orm" + std::to_string(i);
-    repository.impl().ChangeContext({{"userkey", {false, {user}}}});
+    const std::string snack = "mango" + std::to_string(i);
+    repository.impl().ChangeContext(
+        {{"userkey", {false, {"ling"}}}, {"snack", {false, {snack}}}});
     ASSERT_TRUE(repository.impl().WaitForFeatures(
         std::chrono::steady_clock::now() + std::chrono::seconds(10)));
-    ASSERT_EQ(repository.impl().Evaluate("who", {}, {}).value, "userkey=" + user);
+    ASSERT_EQ(repository.impl().Evaluate("who", {}, {}).value, "snack=" + snack + ",userkey=ling");
   }
   done = true;
   for (std::thread& source : sources) source.join();

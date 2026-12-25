@@ -18,7 +18,7 @@ using Reply = TestServer::Reply;
 
 const std::string kPastry = Body(json::array({Feature("1", "kwong", 1, "STRING", "pastry")}));
 
-// The feature "who" evaluated for the request's user.
+// The feature "who", whose value is the context it was asked for with.
 std::string WhoBody(const Request& request) {
   return Body(json::array({Feature("1", "who", 1, "STRING", request.Header("x-featurehub"))}));
 }
@@ -161,14 +161,14 @@ TEST(Polling, PassiveRecoversFromAFailedContextChange) {
       PollingOptions(server, 1s, kServerKey, ConnectMode::kPassivePolling);
   options.wait_for_ready = 500ms;
   const auto provider = Make(options);
-  ASSERT_TRUE(provider->Init(User("ling")).ok());
-  EXPECT_FALSE(provider->SetContext(User("orm")).ok());
+  ASSERT_TRUE(provider->Init(Eating("char-siu")).ok());
+  EXPECT_FALSE(provider->SetContext(Eating("mango")).ok());
   ASSERT_EQ(server.request_count(), 2);
   // Not before the interval has passed, and then once an interval.
-  EXPECT_EQ(Read(*provider, "who", User("orm")), "always wonder");
+  EXPECT_EQ(Read(*provider, "who", Eating("mango")), "always wonder");
   EXPECT_EQ(server.request_count(), 2);
   EXPECT_TRUE(Eventually([&] {
-    return Read(*provider, "who", User("orm")) == "userkey=orm";
+    return Read(*provider, "who", Eating("mango")) == SnackHeader("mango");
   }));
   EXPECT_EQ(server.request_count(), 4);
 }
@@ -307,12 +307,12 @@ TEST(Polling, ServerEvaluatedContexts) {
   });
   const auto provider = Make(PollingOptions(server, 60s, kServerKey));
   EventLog log(*provider);
-  ASSERT_TRUE(provider->Init(User("ling")).ok());
-  EXPECT_EQ(Read(*provider, "who", User("ling")), "userkey=ling");
+  ASSERT_TRUE(provider->Init(Eating("char-siu")).ok());
+  EXPECT_EQ(Read(*provider, "who", Eating("char-siu")), SnackHeader("char-siu"));
   EXPECT_EQ(server.request_count(), 1);
-  EXPECT_EQ(Read(*provider, "who", User("orm")), "userkey=orm");
-  EXPECT_EQ(Read(*provider, "who", User("orm")), "userkey=orm");
-  EXPECT_EQ(Read(*provider, "who", User("ling")), "userkey=ling");
+  EXPECT_EQ(Read(*provider, "who", Eating("mango")), SnackHeader("mango"));
+  EXPECT_EQ(Read(*provider, "who", Eating("mango")), SnackHeader("mango"));
+  EXPECT_EQ(Read(*provider, "who", Eating("char-siu")), SnackHeader("char-siu"));
   const auto requests = server.requests();
   ASSERT_EQ(requests.size(), 3);
   for (const Request& request : requests) {
@@ -329,12 +329,12 @@ TEST(Polling, EachContextGetsItsOwnValuesUnderContention) {
     r.Send(200, WhoBody(request));
   });
   const auto provider = Make(PollingOptions(server, 60s, kServerKey));
-  ASSERT_TRUE(provider->Init(User("ling")).ok());
+  ASSERT_TRUE(provider->Init(Eating("char-siu")).ok());
   std::vector<std::thread> threads;
-  for (const std::string name : {"ling", "orm", "fwend", "fiona"}) {
-    threads.emplace_back([&provider, name] {
+  for (const std::string snack : {"char-siu", "mango", "juad", "pastry"}) {
+    threads.emplace_back([&provider, snack] {
       for (int i = 0; i < 10; ++i) {
-        EXPECT_EQ(Read(*provider, "who", User(name)), "userkey=" + name);
+        EXPECT_EQ(Read(*provider, "who", Eating(snack)), SnackHeader(snack));
       }
     });
   }
@@ -357,17 +357,17 @@ TEST(Polling, AReadNeverGivesAnotherContextsValue) {
       (void)r.WaitForDrop();
     });
     const auto provider = Make(PollingOptions(server, 5ms, kServerKey, mode));
-    ASSERT_TRUE(provider->Init(User("ling")).ok());
+    ASSERT_TRUE(provider->Init(Eating("char-siu")).ok());
     std::atomic<int> right{0};
     std::vector<std::thread> threads;
     for (int i = 0; i < 16; ++i) {
       threads.emplace_back([&, i] {
-        const std::string name = i % 2 == 0 ? "ling" : "orm";
+        const std::string snack = i % 2 == 0 ? "char-siu" : "mango";
         // Few enough not to use up the machine's local ports.
         for (int read = 0; read < 30; ++read) {
-          if (i >= 12) (void)provider->SetContext(User(name));
-          const std::string value = Read(*provider, "who", User(name));
-          if (value == "userkey=" + name) {
+          if (i >= 12) (void)provider->SetContext(Eating(snack));
+          const std::string value = Read(*provider, "who", Eating(snack));
+          if (value == SnackHeader(snack)) {
             ++right;
           } else {
             EXPECT_EQ(value, "always wonder");
@@ -388,11 +388,11 @@ TEST(Polling, ALateContextIsWaitedForAgain) {
   ProviderOptions options = PollingOptions(server, 60s, kServerKey);
   options.wait_for_ready = 300ms;
   const auto provider = Make(options);
-  ASSERT_TRUE(provider->Init(User("ling")).ok());
-  const auto details = *provider->GetStringEvaluation("who", "d", User("orm"));
+  ASSERT_TRUE(provider->Init(Eating("char-siu")).ok());
+  const auto details = *provider->GetStringEvaluation("who", "d", Eating("mango"));
   EXPECT_EQ(details->GetValue(), "d");
   EXPECT_EQ(details->GetErrorCode(), openfeature::ErrorCode::kProviderNotReady);
-  EXPECT_EQ(Read(*provider, "who", User("orm")), "userkey=orm");
+  EXPECT_EQ(Read(*provider, "who", Eating("mango")), SnackHeader("mango"));
   EXPECT_EQ(server.request_count(), 2);  // asked once
 }
 
@@ -402,12 +402,12 @@ TEST(Polling, AfterStoppingOnlyTheHeldContextResolves) {
   });
   const auto provider = Make(PollingOptions(server, 60s, kServerKey));
   EventLog log(*provider);
-  ASSERT_TRUE(provider->Init(User("ling")).ok());
+  ASSERT_TRUE(provider->Init(Eating("char-siu")).ok());
   const auto start = std::chrono::steady_clock::now();
   for (int i = 0; i < 2; ++i) {
-    const auto orm = *provider->GetStringEvaluation("who", "d", User("orm"));
-    EXPECT_EQ(orm->GetErrorCode(), openfeature::ErrorCode::kProviderNotReady);
-    EXPECT_EQ(Read(*provider, "who", User("ling")), "userkey=ling");
+    const auto mango = *provider->GetStringEvaluation("who", "d", Eating("mango"));
+    EXPECT_EQ(mango->GetErrorCode(), openfeature::ErrorCode::kProviderNotReady);
+    EXPECT_EQ(Read(*provider, "who", Eating("char-siu")), SnackHeader("char-siu"));
   }
   EXPECT_LT(std::chrono::steady_clock::now() - start, 5s);  // no waiting
   EXPECT_EQ(server.request_count(), 2);
@@ -422,16 +422,16 @@ TEST(Polling, AskingForAContextAgain) {
   ProviderOptions options = PollingOptions(server, 0ms, kServerKey);
   options.wait_for_ready = 200ms;
   const auto provider = Make(options);
-  ASSERT_TRUE(provider->Init(User("ling")).ok());
-  EXPECT_FALSE(provider->SetContext(User("orm")).ok());
+  ASSERT_TRUE(provider->Init(Eating("char-siu")).ok());
+  EXPECT_FALSE(provider->SetContext(Eating("mango")).ok());
   EXPECT_EQ(server.request_count(), 2);
   failing = false;
   // Resolving does not ask again, as the interval is 0; setting the context does.
-  EXPECT_EQ(Read(*provider, "who", User("orm")), "always wonder");
+  EXPECT_EQ(Read(*provider, "who", Eating("mango")), "always wonder");
   EXPECT_EQ(server.request_count(), 2);
-  EXPECT_TRUE(provider->SetContext(User("orm")).ok());
+  EXPECT_TRUE(provider->SetContext(Eating("mango")).ok());
   EXPECT_EQ(server.request_count(), 3);
-  EXPECT_TRUE(provider->SetContext(User("orm")).ok());
+  EXPECT_TRUE(provider->SetContext(Eating("mango")).ok());
   EXPECT_EQ(server.request_count(), 3);  // held
 }
 
@@ -453,7 +453,7 @@ TEST(Polling, OneContextAskedForByManyThreadsIsOneRequest) {
       ProviderOptions options = PollingOptions(server, 0ms, kServerKey);
       options.wait_for_ready = 1s;
       const auto provider = Make(options);
-      if (!starting) ASSERT_TRUE(provider->Init(User("ling")).ok());
+      if (!starting) ASSERT_TRUE(provider->Init(Eating("char-siu")).ok());
       std::vector<std::thread> threads;
       std::atomic<int> succeeded{0};
       for (int i = 0; i < 20; ++i) {
@@ -461,8 +461,8 @@ TEST(Polling, OneContextAskedForByManyThreadsIsOneRequest) {
           // Some join while the request is in flight.
           std::this_thread::sleep_for(milliseconds(starting ? 0 : i));
           ++asking;
-          const bool ok = starting ? provider->Init(User("orm")).ok()
-                                   : provider->SetContext(User("orm")).ok();
+          const bool ok = starting ? provider->Init(Eating("mango")).ok()
+                                   : provider->SetContext(Eating("mango")).ok();
           if (ok) ++succeeded;
         });
       }
@@ -471,7 +471,7 @@ TEST(Polling, OneContextAskedForByManyThreadsIsOneRequest) {
       const int expected = starting ? 1 : 2;
       EXPECT_EQ(server.request_count(), expected);
       // Asking once it has failed is a new request; when held it is none.
-      (void)provider->SetContext(User("orm"));
+      (void)provider->SetContext(Eating("mango"));
       EXPECT_EQ(server.request_count(), expected + (failing ? 1 : 0));
     }
   }
@@ -485,9 +485,9 @@ TEST(Polling, AContextChangeWhileStartingIsOneRequest) {
   for (int i = 1; i <= 30; ++i) {
     const auto provider = Make(PollingOptions(server, 0ms, kServerKey));
     std::thread setter([&] {
-      while (!provider->SetContext(User("orm")).ok()) std::this_thread::yield();
+      while (!provider->SetContext(Eating("mango")).ok()) std::this_thread::yield();
     });
-    EXPECT_TRUE(provider->Init(User("orm")).ok());
+    EXPECT_TRUE(provider->Init(Eating("mango")).ok());
     setter.join();
     EXPECT_EQ(server.request_count(), i);
   }
@@ -508,7 +508,7 @@ TEST(Polling, InitialisingWithAnotherContextNeverGivesTheFirstOnesValues) {
     SCOPED_TRACE(failing ? "failing" : "slow");
     std::atomic<bool> answer{false};
     TestServer server([&](const Request& request, int, Reply& r) {
-      if (request.Header("x-featurehub") == "userkey=orm") {
+      if (request.Header("x-featurehub") == SnackHeader("mango")) {
         if (failing) return r.Send(503);
         while (!answer) r.Wait(5ms);
       }
@@ -518,21 +518,21 @@ TEST(Polling, InitialisingWithAnotherContextNeverGivesTheFirstOnesValues) {
     options.wait_for_ready = 500ms;
     const auto provider = Make(options);
     // There is no source to ask before the provider is registered.
-    EXPECT_FALSE(provider->SetContext(User("ling")).ok());
+    EXPECT_FALSE(provider->SetContext(Eating("char-siu")).ok());
     EXPECT_EQ(server.request_count(), 0);
-    ASSERT_TRUE(provider->Init(User("ling")).ok());
-    ASSERT_TRUE(provider->SetContext(User("ling")).ok());
-    (void)provider->Init(User("orm"));
+    ASSERT_TRUE(provider->Init(Eating("char-siu")).ok());
+    ASSERT_TRUE(provider->SetContext(Eating("char-siu")).ok());
+    (void)provider->Init(Eating("mango"));
     for (int i = 0; i < 3; ++i) {
-      EXPECT_EQ(Read(*provider, "who", User("orm")), "always wonder");
+      EXPECT_EQ(Read(*provider, "who", Eating("mango")), "always wonder");
     }
     answer = true;
     if (!failing) {
       EXPECT_TRUE(Eventually([&] {
-        return Read(*provider, "who", User("orm")) == "userkey=orm";
+        return Read(*provider, "who", Eating("mango")) == SnackHeader("mango");
       }));
     }
-    EXPECT_EQ(Read(*provider, "who", User("ling")), "userkey=ling");
+    EXPECT_EQ(Read(*provider, "who", Eating("char-siu")), SnackHeader("char-siu"));
   }
 }
 
@@ -542,16 +542,16 @@ TEST(Polling, StartingAndChangingContextAtOnceIsOneRequestForEach) {
   });
   for (int i = 0; i < 200; ++i) {
     // Each try has its own contexts, so that they can be counted at the end.
-    const std::string ling = "ling" + std::to_string(i);
-    const std::string orm = "orm" + std::to_string(i);
+    const std::string before = "char-siu" + std::to_string(i);
+    const std::string after = "mango" + std::to_string(i);
     const auto provider = Make(PollingOptions(server, 0ms, kServerKey));
     std::thread setter([&] {
       if (i % 2 == 0) std::this_thread::sleep_for(std::chrono::microseconds(i * 5));
-      while (!provider->SetContext(User(orm)).ok()) std::this_thread::yield();
+      while (!provider->SetContext(Eating(after)).ok()) std::this_thread::yield();
     });
-    EXPECT_TRUE(provider->Init(User(ling)).ok());
+    EXPECT_TRUE(provider->Init(Eating(before)).ok());
     setter.join();
-    ASSERT_EQ(Read(*provider, "who", User(orm)), "userkey=" + orm);
+    ASSERT_EQ(Read(*provider, "who", Eating(after)), SnackHeader(after));
   }
   EXPECT_EQ(MostForOneContext(server), 1);
 }
@@ -566,11 +566,11 @@ TEST(Polling, QuickContextChangesAreOneRequestForEach) {
     ProviderOptions options = PollingOptions(server, 0ms, kServerKey);
     options.wait_for_ready = 5s;
     const auto provider = Make(options);
-    ASSERT_TRUE(provider->Init(User("ling")).ok());
+    ASSERT_TRUE(provider->Init(Eating("char-siu")).ok());
     std::vector<std::thread> threads;
-    for (const std::string name : {"kwong", "fiona", "uni", "tofu", "orm"}) {
-      threads.emplace_back([&provider, name] {
-        EXPECT_TRUE(provider->SetContext(User(name)).ok());
+    for (const std::string snack : {"noodles", "pastry", "uni", "tofu", "mango"}) {
+      threads.emplace_back([&provider, snack] {
+        EXPECT_TRUE(provider->SetContext(Eating(snack)).ok());
       });
       if (!at_once) threads.back().join();
     }
@@ -590,12 +590,12 @@ TEST(Polling, ContextsReplacedBeforeTheyAreAnswered) {
   ProviderOptions options = PollingOptions(server, 0ms, kServerKey);
   options.wait_for_ready = 500ms;
   const auto provider = Make(options);
-  ASSERT_TRUE(provider->Init(User("ling")).ok());
-  for (const std::string name : {"kwong", "fiona", "uni", "tofu"}) {
-    EXPECT_FALSE(provider->SetContext(User(name)).ok());
+  ASSERT_TRUE(provider->Init(Eating("char-siu")).ok());
+  for (const std::string snack : {"noodles", "pastry", "uni", "tofu"}) {
+    EXPECT_FALSE(provider->SetContext(Eating(snack)).ok());
   }
   EXPECT_TRUE(Eventually([&] {
-    return Read(*provider, "who", User("tofu")) == "userkey=tofu";
+    return Read(*provider, "who", Eating("tofu")) == SnackHeader("tofu");
   }));
   EXPECT_EQ(server.request_count(), 5);
   EXPECT_EQ(MostForOneContext(server), 1);

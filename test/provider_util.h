@@ -24,6 +24,20 @@ inline openfeature::EvaluationContext User(const std::string& name) {
   return openfeature::EvaluationContext::Builder().WithTargetingKey(name).Build();
 }
 
+// A server-evaluated key is for one user, always ling here. What
+// changes is one of that user's own attributes.
+inline openfeature::EvaluationContext Eating(const std::string& snack) {
+  return openfeature::EvaluationContext::Builder()
+      .WithTargetingKey("ling")
+      .WithAttribute("snack", snack)
+      .Build();
+}
+
+// The x-featurehub header for that.
+inline std::string SnackHeader(const std::string& snack) {
+  return "snack=" + snack + ",userkey=ling";
+}
+
 inline ProviderOptions OptionsFor(const TestServer& server,
                                   std::string key = kClientKey) {
   internal::Limits::Get().min_poll_interval_ms = 1;
