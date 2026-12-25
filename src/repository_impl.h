@@ -128,6 +128,8 @@ class FeatureRepository::Impl {
   // The context the features held were fetched for.
   std::string held_header_;
   uint64_t held_generation_ = 0;
+  // The context of the last full set that was not a store's.
+  std::optional<uint64_t> source_generation_;
 
   int next_listener_ = 1;
   internal::Listeners<ReadinessListener> readiness_listeners_;

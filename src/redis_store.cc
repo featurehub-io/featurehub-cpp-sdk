@@ -3,6 +3,7 @@
 #include <hiredis/hiredis.h>
 #include <sys/time.h>
 
+#include <exception>
 #include <initializer_list>
 #include <string_view>
 #include <utility>
@@ -130,10 +131,19 @@ class RedisBackend : public SharedBackend {
     timeout.tv_sec = static_cast<decltype(timeout.tv_sec)>(milliseconds / 1000);
     timeout.tv_usec =
         static_cast<decltype(timeout.tv_usec)>(milliseconds % 1000 * 1000);
-    context_.reset(options_.connect
-                       ? options_.connect()
-                       : redisConnectWithTimeout(options_.host.c_str(),
-                                                 options_.port, timeout));
+    if (options_.connect) {
+      // The application's code, on the store's own thread.
+      try {
+        context_.reset(options_.connect());
+      } catch (const std::exception& e) {
+        return Fail(absl::StrCat("the connect hook threw: ", e.what()));
+      } catch (...) {
+        return Fail("the connect hook threw an exception");
+      }
+    } else {
+      context_.reset(redisConnectWithTimeout(options_.host.c_str(),
+                                             options_.port, timeout));
+    }
     if (context_ == nullptr) return Fail("could not connect");
     if (context_->err != 0) return Fail(std::string(context_->errstr));
     redisSetTimeout(context_.get(), timeout);

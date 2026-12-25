@@ -34,7 +34,8 @@ class FeatureStore {
   // FeatureSource::kStore). An error is logged, and the provider carries on
   // without the store.
   virtual absl::Status Attach(const FeatureStoreTarget& target) = 0;
-  // Can be called more than once.
+  // Can be called more than once, but not after Attach has given an error: then
+  // Attach has to clean up itself.
   virtual void Close() {}
 
   // Whether other processes keep this store up to date, so that it can be a

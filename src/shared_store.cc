@@ -117,12 +117,10 @@ std::string FeaturesSha(const std::vector<json>& features) {
 
 std::optional<std::vector<json>> ParseStored(std::string_view text) {
   const std::optional<json> list = ParseJson(text);
-  if (!list || !list->is_array() ||
-      !std::all_of(list->begin(), list->end(),
-                   [](const json& value) { return value.is_object(); })) {
-    return std::nullopt;
-  }
-  return ValidFeatures(*list);
+  if (!list || !list->is_array()) return std::nullopt;
+  Features features = ValidFeatures(*list);
+  if (features.empty() && !list->empty()) return std::nullopt;
+  return features;
 }
 
 absl::Status CheckSharedStoreOptions(const SharedStoreOptions& options) {
@@ -282,7 +280,7 @@ class SharedStore::Worker {
     features = Merge(unwritten_, std::move(features));
     if (!repository_->impl().NotifyStored(features, handled_)) return;
     last_sha_ = stored.sha;
-    known_ = std::move(features);
+    known_ = AsSent(std::move(features));
     repository_has_set_ = true;
   }
 
@@ -334,6 +332,8 @@ class SharedStore::Worker {
       case RawUpdate::Kind::kFeatures: {
         incoming = ValidFeatures(update.payload);
         known_ = incoming;
+        sent_.clear();
+        for (const json& feature : incoming) sent_[IdOf(feature)] = feature;
         repository_has_set_ = true;
         unwritten_.clear();
         // What this process last saw there that the set leaves out no longer
@@ -354,13 +354,20 @@ class SharedStore::Worker {
       case RawUpdate::Kind::kFeature:
         if (!IsFeature(update.payload)) return;
         incoming = {update.payload};
-        if (known_) known_ = Merge(incoming, *std::move(known_));
+        if (json& sent = sent_[IdOf(update.payload)];
+            sent.is_null() || VersionOf(update.payload) >= VersionOf(sent)) {
+          sent = update.payload;
+        }
+        if (known_) known_ = AsSent(Merge(incoming, *std::move(known_)));
         break;
       case RawUpdate::Kind::kDelete:
         is_removed = [&update](const json& f) {
           return IsSame(f, update.payload);
         };
         if (known_) EraseIf(&*known_, is_removed);
+        for (auto it = sent_.begin(); it != sent_.end();) {
+          it = is_removed(it->second) ? sent_.erase(it) : std::next(it);
+        }
         EraseIf(&unwritten_, is_removed);
         for (const std::optional<Features>* const seen :
              std::initializer_list<const std::optional<Features>*>{
@@ -447,9 +454,21 @@ class SharedStore::Worker {
       last_sha_.reset();
     }
     last_ = features;
-    known_ = features;
+    known_ = AsSent(features);
     ForgetWritten(features);
     unremoved_.clear();
+  }
+
+  // A stored copy can be from before a feature was renamed, or its type
+  // changed, which gives it no new version: FeatureHub's own is kept then.
+  Features AsSent(Features features) const {
+    for (json& feature : features) {
+      const auto it = sent_.find(IdOf(feature));
+      if (it != sent_.end() && VersionOf(it->second) == VersionOf(feature)) {
+        feature = it->second;
+      }
+    }
+    return features;
   }
 
   void ForgetWritten(const Features& stored) {
@@ -504,6 +523,8 @@ class SharedStore::Worker {
   std::optional<Features> last_;
   // The features this process has, whether or not they were written.
   std::optional<Features> known_;
+  // The ones FeatureHub has sent this process, by id.
+  std::map<std::string, json> sent_;
   // What FeatureHub sent whose write was given up: features, and the ids of
   // removed ones with the version last seen.
   Features unwritten_;

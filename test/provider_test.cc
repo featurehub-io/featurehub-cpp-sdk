@@ -438,6 +438,21 @@ TEST(Provider, StoppingAfterAContextChangeKeepsWhichFeaturesAreHeld) {
   EXPECT_EQ(Read(*provider, "who", Eating("char-siu")), "char-siu");
 }
 
+// FeatureHub rejects the provider, and a store then has features.
+TEST(Provider, FeaturesAfterARejectionDoNotMakeItReady) {
+  FakeSource source;
+  source.on_start = [](FakeSource& s) {
+    s.repository->NotifyFailure("juad");
+    s.repository->NotifyFeatures(
+        json::array({Feature("1", "kwong", 1, "STRING", "pastry")}),
+        FeatureSource::kStore);
+  };
+  const auto provider = Make(FakeOptions(source));
+  EventLog log(*provider);
+  EXPECT_FALSE(provider->Init(User("ling")).ok());
+  EXPECT_THAT(log.AtLeast(1), ElementsAre("ERROR PROVIDER_FATAL"));
+}
+
 TEST(Provider, ShuttingDownFromAListener) {
   TestServer server([](const Request&, int n, TestServer::Reply& r) {
     r.Send(200, Body(json::array({Feature("1", "kwong", n, "NUMBER", n)})));

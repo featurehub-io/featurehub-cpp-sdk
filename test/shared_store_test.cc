@@ -455,6 +455,65 @@ TEST_F(SharedStoreTest, UnreadableIsIgnoredThenReplaced) {
   }
 }
 
+// Conformance store-nothing-valid.
+TEST_F(SharedStoreTest, ASetWithNothingValidIsNotAnEmptyOne) {
+  for (const bool read_only : {false, true}) {
+    for (const char* const text : {"[{}]", "[null]"}) {
+      SCOPED_TRACE(text + std::string(read_only ? ", read-only" : ""));
+      server_.Set({"ling:1"});
+      Process process(&server_, read_only);
+      server_.SetText(text);
+      Settle();
+      EXPECT_EQ(process.Held(), Set{"ling:1"});
+      EXPECT_EQ(process.changes, 0);
+      // What is not valid is skipped when something is.
+      server_.SetText("[null, {}, " + F("ling:2").dump() + "]");
+      EXPECT_TRUE(Eventually([&] { return process.Held() == Set{"ling:2"}; }));
+      server_.SetText("[]");
+      EXPECT_TRUE(Eventually([&] { return process.Held() == Set{}; }));
+    }
+  }
+}
+
+// Conformance redis-refresh-keeps-renames.
+TEST_F(SharedStoreTest, ARefreshKeepsRenames) {
+  const auto named = [](const std::string& key, const std::string& type) {
+    return Feature("1", key, 1, type, "pastry");
+  };
+  for (const bool full_set : {true, false}) {
+    SCOPED_TRACE(full_set ? "full set" : "single feature");
+    server_.SetText(json::array({named("kwong", "STRING")}).dump());
+    Process process(&server_);
+    const auto value = [&process](const char* key) {
+      return process.repository->impl().Evaluate(key, {}, {}).value;
+    };
+    process.repository->NotifyFeatures(json::array({named("kwong", "STRING")}));
+    // The store is not written, as no version is new.
+    const json renamed = named("kwong-pastry", "STRING");
+    if (full_set) {
+      process.repository->NotifyFeatures(json::array({renamed}));
+    } else {
+      process.repository->NotifyFeature(renamed);
+    }
+    Settle();
+    // Another process adds a feature.
+    server_.SetText(json::array({named("kwong", "STRING"), F("orm:2")}).dump());
+    ASSERT_TRUE(
+        Eventually([&] { return process.Held() == Set{"1:1", "orm:2"}; }));
+    EXPECT_EQ(value("kwong-pastry"), "pastry");
+    EXPECT_TRUE(value("kwong").is_null());
+    // The old key is not written when the store has lost its features either.
+    Settle();
+    server_.SetText(std::nullopt);
+    process.repository->NotifyFeature(F("orm:3"));
+    ASSERT_TRUE(
+        Eventually([&] { return server_.Held() == Set{"1:1", "orm:3"}; }));
+    const std::lock_guard<std::mutex> lock(server_.mutex);
+    EXPECT_THAT(*server_.item, HasSubstr("kwong-pastry"));
+    EXPECT_THAT(*server_.item, ::testing::Not(HasSubstr("\"kwong\"")));
+  }
+}
+
 TEST_F(SharedStoreTest, SeveralProcessesAtOnce) {
   server_.Set({});
   std::vector<std::unique_ptr<Process>> processes;
@@ -661,6 +720,36 @@ TEST(Stores, StayAttachedAfterATimeout) {
   EXPECT_EQ(Read(*provider, "kwong", User("ling")), "pastry");
   EXPECT_EQ(log.events(), (std::vector<std::string>{"ERROR GENERAL", "READY"}));
   EXPECT_TRUE(provider->Shutdown().ok());
+  EXPECT_EQ(store->closes, 1);
+}
+
+// One store given to two providers: the second is refused it, and must not
+// close it.
+TEST(Stores, AreOnlyClosedByTheProviderTheyAreAttachedTo) {
+  struct Once : FeatureStore {
+    absl::Status Attach(const FeatureStoreTarget&) override {
+      if (attached) return absl::FailedPreconditionError("used already");
+      attached = true;
+      return absl::OkStatus();
+    }
+    void Close() override { ++closes; }
+    bool attached = false;
+    int closes = 0;
+  };
+  TestServer server([](const Request&, int, TestServer::Reply& r) {
+    r.Send(200, Body(nlohmann::json::array(
+                    {Feature("1", "kwong", 1, "STRING", "pastry")})));
+  });
+  const auto store = std::make_shared<Once>();
+  ProviderOptions options = PollingOptions(server, 60s);
+  options.stores = {store};
+  const auto first = Make(options);
+  const auto second = Make(options);
+  ASSERT_TRUE(first->Init(User("ling")).ok());
+  ASSERT_TRUE(second->Init(User("orm")).ok());
+  EXPECT_TRUE(second->Shutdown().ok());
+  EXPECT_EQ(store->closes, 0);
+  EXPECT_TRUE(first->Shutdown().ok());
   EXPECT_EQ(store->closes, 1);
 }
 

@@ -264,8 +264,10 @@ NotifyResult FeatureRepository::Impl::NotifySet(
   // taken, or the last of those with the same one. A store's is one
   // environment's, and has a feature made again after the one it replaced.
   std::map<std::string, FeatureState> incoming;
+  std::vector<FeatureState> stored;  // every one of a store's
   for (const nlohmann::json& json : features) {
     if (auto feature = FeatureState::FromJson(json)) {
+      if (kind == SetKind::kStore) stored.push_back(*feature);
       const auto it = incoming.find(feature->key);
       if (it == incoming.end() || kind != SetKind::kFeatureHub ||
           feature->version >= it->second.version) {
@@ -286,7 +288,31 @@ NotifyResult FeatureRepository::Impl::NotifySet(
     }
     Impl::Features updated;
     std::vector<std::string> changed;
+    std::set<std::string> kept_ids;
+    if (kind == SetKind::kStore &&
+        r.source_generation_ == r.context_.generation) {
+      // Once FeatureHub has sent its features, a store's copy with the same
+      // version and another key or type is out of date. The one held stays: a
+      // renamed one whatever else the store has under its new key.
+      for (const FeatureState& copy : stored) {
+        const auto held = FindId(r.features_, copy.id);
+        if (held == r.features_.end() ||
+            held->second->version != copy.version) {
+          continue;
+        }
+        const bool renamed = held->first != copy.key;
+        if (renamed || (held->second->type != copy.type &&
+                        incoming.at(copy.key).id == copy.id)) {
+          updated[held->first] = held->second;
+          kept_ids.insert(copy.id);
+        }
+      }
+    }
+    const Impl::Features kept_features = updated;
     for (auto& [key, feature] : incoming) {
+      if (kept_ids.count(feature.id) > 0 || kept_features.count(key) > 0) {
+        continue;
+      }
       const auto held = r.features_.find(key);
       // A store's set may be from before a feature was renamed: then that one
       // stays under the key it has.
@@ -329,6 +355,9 @@ NotifyResult FeatureRepository::Impl::NotifySet(
     r.received_features_ = true;
     r.held_generation_ = r.context_.generation;
     r.held_header_ = r.context_.header;
+    if (kind == SetKind::kFeatureHub) {
+      r.source_generation_ = r.context_.generation;
+    }
     if (!first) r.PostFeaturesChanged(std::move(changed));
     if (r.readiness_ != Readiness::kFailed) {
       const bool stale = r.StoppedLocked();

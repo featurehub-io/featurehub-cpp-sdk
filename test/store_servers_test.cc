@@ -239,6 +239,24 @@ TEST(RedisStore, OutOfReach) {
   EXPECT_EQ(Read(*provider, "kwong", User("ling")), "pastry");
 }
 
+TEST(RedisStore, AHookThatThrows) {
+  TestServer server([](const Request&, int, TestServer::Reply& r) {
+    r.Send(200, Body(json::array({Feature("1", "kwong", 1, "STRING", "pastry")})));
+  });
+  for (const bool standard : {true, false}) {
+    ProviderOptions options = PollingOptions(server, 60s);
+    RedisStoreOptions redis;
+    redis.connect = [standard]() -> redisContext* {
+      if (standard) throw std::runtime_error("always wonder");
+      throw 7;
+    };
+    options.stores = {*RedisFeatureStore::Create(redis)};
+    const auto provider = Make(options);
+    ASSERT_TRUE(provider->Init(User("ling")).ok());
+    EXPECT_EQ(Read(*provider, "kwong", User("ling")), "pastry");
+  }
+}
+
 class MemcacheStoreTest : public ::testing::Test {
  protected:
   void SetUp() override {

@@ -26,8 +26,8 @@ std::string ShaOfVersions(
     std::vector<std::pair<std::string, int64_t>> versions);
 std::string FeaturesSha(const std::vector<nlohmann::json>& features);
 
-// The features in the text a store holds: nullopt if it is not a JSON array of
-// objects. Entries that are not valid features are left out.
+// The features in the text a store holds: nullopt if it is not a JSON array, or
+// has entries of which none is a valid feature. Those that are not are left out.
 std::optional<std::vector<nlohmann::json>> ParseStored(std::string_view text);
 
 struct Stored {

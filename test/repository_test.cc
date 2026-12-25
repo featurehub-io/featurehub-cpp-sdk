@@ -215,6 +215,62 @@ TEST_F(RepositoryTest, ALateUpdateFromBeforeARename) {
   EXPECT_TRUE(changes_.empty());
 }
 
+// Conformance renamed-feature-store.
+TEST_F(RepositoryTest, AStoreDoesNotUndoARename) {
+  const json renamed = Feature("1", "new", 1, "STRING", "tofu");
+  const json old = Feature("1", "old", 1, "STRING", "tofu");
+  repository_.NotifyFeatures(json::array({old}), FeatureSource::kStore);
+  repository_.NotifyFeatures(json::array({renamed}));
+  EXPECT_EQ(Value("new"), "tofu");
+  EXPECT_TRUE(Value("old").is_null());
+  std::atomic<int> changes{0};
+  repository_.AddFeaturesChangedListener([&](const auto&) { ++changes; });
+  // Alone, and with a deleted feature that had the new key before.
+  for (const json& stored :
+       {json::array({old}),
+        json::array({old, Feature("2", "new", 1, "STRING", "juad")}),
+        json::array({old, Feature("2", "new", 5, "STRING", "juad")}),
+        json::array({Feature("2", "new", 5, "STRING", "juad"), old}),
+        json::array({Feature("1", "new", 1, "NUMBER", 7)})}) {
+    repository_.NotifyFeatures(stored, FeatureSource::kStore);
+    EXPECT_EQ(Value("new"), "tofu") << stored;
+    EXPECT_TRUE(Value("old").is_null()) << stored;
+  }
+  EXPECT_EQ(changes, 0);
+  repository_.NotifyFeatures(
+      json::array({Feature("1", "newer", 2, "STRING", "uni")}),
+      FeatureSource::kStore);
+  EXPECT_EQ(Value("newer"), "uni");
+  EXPECT_TRUE(Value("new").is_null());
+}
+
+// The store has the feature held, and one made again with its key.
+TEST_F(RepositoryTest, AStoresFeatureMadeAgainWithTheKey) {
+  for (const char* const type : {"STRING", "JSON"}) {
+    FeatureRepository repository;
+    repository.NotifyFeatures(
+        json::array({Feature("1", "kwong", 1, "STRING", "tofu")}));
+    repository.NotifyFeatures(
+        json::array({Feature("1", "kwong", 1, type, "tofu"),
+                     Feature("2", "kwong", 2, "STRING", "uni")}),
+        FeatureSource::kStore);
+    EXPECT_EQ(repository.impl().Evaluate("kwong", {}, {}).value, "uni") << type;
+  }
+}
+
+// It is FeatureHub's set for the current context that counts.
+TEST_F(RepositoryTest, AStoresRenameAfterAContextChange) {
+  ChangeContext("char-siu");
+  repository_.NotifyFeatures(
+      json::array({Feature("1", "new", 1, "STRING", "tofu")}));
+  ChangeContext("mango");
+  repository_.NotifyFeatures(
+      json::array({Feature("1", "old", 1, "STRING", "uni")}),
+      FeatureSource::kStore);
+  EXPECT_EQ(Value("old"), "uni");
+  EXPECT_TRUE(Value("new").is_null());
+}
+
 TEST_F(RepositoryTest, RenamedToAKeyInUse) {
   const json held = json::array({Feature("1", "old", 1, "STRING", "uni"),
                                  Feature("2", "new", 5, "STRING", "chago")});

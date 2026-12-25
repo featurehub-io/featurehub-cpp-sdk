@@ -235,6 +235,9 @@ class FeatureHubProvider::Core : public std::enable_shared_from_this<Core> {
   struct Session {
     std::shared_ptr<FeatureRepository> repository;
     std::unique_ptr<Transport> transport;
+    // Those attached, or being attached: one that refused may be another
+    // provider's.
+    std::mutex stores_mutex;
     std::vector<std::shared_ptr<FeatureStore>> stores;
     // Held by a resolution with a source that is sent the context: there is
     // one context at a time.
@@ -263,9 +266,12 @@ class FeatureHubProvider::Core : public std::enable_shared_from_this<Core> {
                          ConnectionEvent event);
   static void CloseSession(Session& session);
   static void CloseStores(Session& session) {
-    for (const auto& store : session.stores) {
-      if (store != nullptr) store->Close();
+    std::vector<std::shared_ptr<FeatureStore>> stores;
+    {
+      const std::lock_guard<std::mutex> lock(session.stores_mutex);
+      stores = session.stores;
     }
+    for (const auto& store : stores) store->Close();
   }
   bool IsClosed(const Session& session) const {
     const std::lock_guard<std::mutex> lock(mutex_);
@@ -355,7 +361,6 @@ FeatureHubProvider::Core::StartSession(const Attributes& context,
                                        Clock::time_point deadline) {
   auto session = std::make_shared<Session>();
   session->repository = std::make_shared<FeatureRepository>();
-  session->stores = config_.options.stores;
   FeatureRepository& repository = *session->repository;
   repository.impl().SetLog(config_.options.log);
   if (!config_.client_evaluated) repository.impl().ChangeContext(context);
@@ -376,8 +381,12 @@ FeatureHubProvider::Core::StartSession(const Attributes& context,
       absl::StrContains(config_.options.api_key, '*');
   store_target.read_only = config_.options.read_only;
   store_target.log = config_.options.log;
-  for (const auto& store : session->stores) {
+  for (const auto& store : config_.options.stores) {
     if (store == nullptr) continue;
+    {
+      const std::lock_guard<std::mutex> lock(session->stores_mutex);
+      session->stores.push_back(store);
+    }
     store_target.max_wait = std::max(
         std::chrono::milliseconds(0),
         std::chrono::duration_cast<std::chrono::milliseconds>(deadline -
@@ -388,6 +397,10 @@ FeatureHubProvider::Core::StartSession(const Attributes& context,
     } catch (...) {  // logged below
     }
     if (!status.ok()) {
+      {
+        const std::lock_guard<std::mutex> lock(session->stores_mutex);
+        session->stores.pop_back();
+      }
       config_.options.log(LogLevel::kError,
                           absl::StrCat("carrying on without a feature store: ",
                                        status.message()));
@@ -497,9 +510,11 @@ absl::Status FeatureHubProvider::Core::FinishInit(
     using Phase = Session::Phase;
     const FeatureRepository& repository = *session->repository;
     const Readiness readiness = repository.readiness();
-    // Readiness is Stale if the context has changed since they arrived.
+    // Readiness is Stale if the context has changed since they arrived, and
+    // Failed if they are a store's and FeatureHub has rejected the provider.
     const bool usable =
-        arrived || readiness == Readiness::kReady ||
+        (arrived && readiness != Readiness::kFailed) ||
+        readiness == Readiness::kReady ||
         (readiness == Readiness::kStale && session->repository->impl().stopped());
     if (session->phase == Phase::kClosed) {
       status = absl::CancelledError("the provider was shut down");
