@@ -119,6 +119,8 @@ bool FeatureRepository::Impl::ChangeContext(
       // own context, if this is it.
       KeepHeldContext();
     } else if (!received_features_) {
+      // Any single ones were the earlier context's.
+      features_.clear();
       held_generation_ = context_.generation;
       held_header_ = context_.header;
     } else if (readiness_ == Readiness::kReady) {
@@ -145,9 +147,32 @@ bool FeatureRepository::Impl::WaitForFeatures(Clock::time_point deadline) {
     return received_features_ && held_generation_ == context_.generation;
   };
   changed_.wait_until(lock, deadline, [this, &held] {
-    return held() || StoppedLocked() || closed_;
+    return held() || StoppedLocked() || GaveUpLocked() || closed_;
   });
   return held() && !closed_;
+}
+
+void FeatureRepository::Impl::GiveUp(uint64_t generation) {
+  {
+    const std::lock_guard<std::mutex> lock(mutex_);
+    given_up_generation_ = generation;
+  }
+  changed_.notify_all();
+}
+
+void FeatureRepository::Impl::TryAgain() {
+  const std::lock_guard<std::mutex> lock(mutex_);
+  given_up_generation_.reset();
+}
+
+bool FeatureRepository::Impl::gave_up() const {
+  const std::lock_guard<std::mutex> lock(mutex_);
+  return GaveUpLocked();
+}
+
+bool FeatureRepository::Impl::has_source_set() const {
+  const std::lock_guard<std::mutex> lock(mutex_);
+  return source_generation_.has_value();
 }
 
 void FeatureRepository::Impl::Close() {
@@ -252,6 +277,82 @@ void FeatureRepository::Impl::PublishRaw(RawUpdate::Kind kind,
   for (const auto& [id, listener] : raw_listeners_) listener(update);
 }
 
+// It can be out of date, so a feature is compared with the one held that it
+// replaces: the same one, which it may have renamed, and any other one that has
+// its key. One that is too old changes neither.
+FeatureRepository::Impl::Features FeatureRepository::Impl::MergeStored(
+    std::map<std::string, FeatureState> incoming,
+    const std::vector<FeatureState>& stored) const {
+  Features updated;
+  std::set<std::string> kept_ids;
+  if (source_generation_ == context_.generation) {
+    // Once FeatureHub has sent its features, a store's copy with the same
+    // version and another key or type is out of date. The one held stays: a
+    // renamed one whatever else the store has under its new key.
+    for (const FeatureState& copy : stored) {
+      const auto held = FindId(features_, copy.id);
+      if (held == features_.end() || held->second->version != copy.version) {
+        continue;
+      }
+      if (held->first != copy.key ||
+          (held->second->type != copy.type &&
+           incoming.at(copy.key).id == copy.id)) {
+        updated[held->first] = held->second;
+        kept_ids.insert(copy.id);
+      }
+    }
+  }
+
+  std::set<std::string> applied;  // keys
+  for (const auto& [key, feature] : incoming) {
+    const auto same = FindId(features_, feature.id);
+    if (kept_ids.count(feature.id) == 0 && updated.count(key) == 0 &&
+        (same == features_.end() || Replaces(feature, *same->second, false))) {
+      applied.insert(key);
+    }
+  }
+  // A key is free if the feature that holds it is renamed by this set too.
+  // Rejecting one can take a key from another, so this goes on until none is.
+  const auto is_free = [&](const FeatureState& holder) {
+    return !holder.id.empty() &&
+           std::any_of(applied.begin(), applied.end(),
+                       [&](const std::string& key) {
+                         return key != holder.key &&
+                                incoming.at(key).id == holder.id;
+                       });
+  };
+  for (bool rejected = true; rejected;) {
+    rejected = false;
+    for (auto it = applied.begin(); it != applied.end();) {
+      const FeatureState& feature = incoming.at(*it);
+      const auto held = features_.find(*it);
+      if (held != features_.end() && !Replaces(feature, *held->second, false) &&
+          (feature.id == held->second->id || !is_free(*held->second))) {
+        it = applied.erase(it);
+        rejected = true;
+      } else {
+        ++it;
+      }
+    }
+  }
+
+  std::vector<Features::const_iterator> kept;
+  for (auto& [key, feature] : incoming) {
+    if (applied.count(key) > 0) {
+      updated[key] = std::make_shared<const FeatureState>(std::move(feature));
+    } else {
+      kept.push_back(FindId(features_, feature.id));
+      kept.push_back(features_.find(key));
+    }
+  }
+  for (const auto& held : kept) {
+    if (held != features_.end() && !is_free(*held->second)) {
+      updated.emplace(held->first, held->second);
+    }
+  }
+  return updated;
+}
+
 NotifyResult FeatureRepository::Impl::NotifySet(
     const nlohmann::json& features, SetKind kind,
     std::optional<uint64_t> generation, std::optional<uint64_t> after_update) {
@@ -286,59 +387,26 @@ NotifyResult FeatureRepository::Impl::NotifySet(
     if (kind == SetKind::kFeatureHub) {
       r.PublishRaw(RawUpdate::Kind::kFeatures, features);
     }
+    const bool same_context = r.held_generation_ == r.context_.generation;
     Impl::Features updated;
     std::vector<std::string> changed;
-    std::set<std::string> kept_ids;
-    if (kind == SetKind::kStore &&
-        r.source_generation_ == r.context_.generation) {
-      // Once FeatureHub has sent its features, a store's copy with the same
-      // version and another key or type is out of date. The one held stays: a
-      // renamed one whatever else the store has under its new key.
-      for (const FeatureState& copy : stored) {
-        const auto held = FindId(r.features_, copy.id);
-        if (held == r.features_.end() ||
-            held->second->version != copy.version) {
-          continue;
-        }
-        const bool renamed = held->first != copy.key;
-        if (renamed || (held->second->type != copy.type &&
-                        incoming.at(copy.key).id == copy.id)) {
-          updated[held->first] = held->second;
-          kept_ids.insert(copy.id);
-        }
+    if (kind == SetKind::kStore && same_context) {
+      updated = r.MergeStored(std::move(incoming), stored);
+    } else {
+      for (auto& [key, feature] : incoming) {
+        // The set says which key each feature has, so only the same feature
+        // under the same key can be too old. The features held for an earlier
+        // context are replaced whatever their versions, as are a read-only
+        // provider's.
+        const auto held = r.features_.find(key);
+        updated[key] =
+            held != r.features_.end() && same_context &&
+                    kind == SetKind::kFeatureHub &&
+                    !Replaces(feature, *held->second, true)
+                ? held->second
+                : std::make_shared<const FeatureState>(std::move(feature));
       }
     }
-    const Impl::Features kept_features = updated;
-    for (auto& [key, feature] : incoming) {
-      if (kept_ids.count(feature.id) > 0 || kept_features.count(key) > 0) {
-        continue;
-      }
-      const auto held = r.features_.find(key);
-      // A store's set may be from before a feature was renamed: then that one
-      // stays under the key it has.
-      if (const auto renamed = kind == SetKind::kStore
-                                   ? FindId(r.features_, feature.id)
-                                   : r.features_.end();
-          renamed != r.features_.end() && renamed->first != key &&
-          (!Replaces(feature, *renamed->second, false) ||
-           (held != r.features_.end() &&
-            !Replaces(feature, *held->second, false)))) {
-        for (const auto& kept : {renamed, held}) {
-          if (kept != r.features_.end() &&
-              (kept->first == key || incoming.count(kept->first) == 0)) {
-            updated[kept->first] = kept->second;
-          }
-        }
-        continue;
-      }
-      updated[key] =
-          held != r.features_.end() && kind != SetKind::kOnlySource &&
-                  !Replaces(feature, *held->second,
-                            kind == SetKind::kFeatureHub)
-              ? held->second
-              : std::make_shared<const FeatureState>(std::move(feature));
-    }
-    const bool same_context = r.held_generation_ == r.context_.generation;
     for (const auto& [key, feature] : updated) {
       const auto held = r.features_.find(key);
       if (held == r.features_.end() ||

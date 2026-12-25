@@ -32,7 +32,12 @@ class PollingTransport::Worker {
       } else if (next_poll_ && !dead_) {
         if (wake_.wait_until(lock, *next_poll_) == std::cv_status::timeout &&
             next_poll_ && Clock::now() >= *next_poll_) {
-          wanted_ = true;
+          if (target_.mode == ConnectMode::kPassivePolling &&
+              target_.repository->impl().waiting == 0) {
+            next_poll_.reset();  // the next one to read a flag asks
+          } else {
+            wanted_ = true;
+          }
         }
       } else {
         wake_.wait(lock);
@@ -47,11 +52,12 @@ class PollingTransport::Worker {
         succeeded_generation_ == current) {
       return;
     }
-    const FeatureRepository::Impl& repository = target_.repository->impl();
+    FeatureRepository::Impl& repository = target_.repository->impl();
     if (failed_generation_ == current &&
         repository.failed_polls > repository.failed_polls_when_asked) {
       return;  // it failed while the caller was waiting to ask for it
     }
+    repository.TryAgain();
     wanted_ = true;
     if (in_flight_) cancel_.Cancel();  // for a context no longer wanted
     wake_.notify_all();
@@ -114,14 +120,19 @@ class PollingTransport::Worker {
     if (outcome == Outcome::kFailed) {
       failed_generation_ = context.generation;
       ++target_.repository->impl().failed_polls;
+      if (target_.poll_interval.count() == 0) {
+        target_.repository->impl().GiveUp(context.generation);
+      }
     }
     if (outcome == Outcome::kStopped) dead_ = true;
     // Measured from when the poll finished, so a slow server is not polled
     // more often than the interval.
     finished_at_ = Clock::now();
     ++finished_count_;
-    // An interval of 0 is to poll once.
-    if (target_.mode == ConnectMode::kActivePolling &&
+    // An interval of 0 is to poll once. When polling passively, whoever waits
+    // for features that could not be fetched asks again.
+    if ((target_.mode == ConnectMode::kActivePolling ||
+         outcome == Outcome::kFailed) &&
         target_.poll_interval.count() > 0) {
       next_poll_ = *finished_at_ + interval_;
     }
@@ -161,8 +172,7 @@ class PollingTransport::Worker {
     if (status == 304 && !etag_.empty()) return Outcome::kDone;
     if (status == 200 || status == 236) {
       const Outcome outcome = Load(context, response, interval);
-      if (status == 200) return outcome;
-      // The environment is stale even if its last features cannot be used.
+      if (status == 200 || outcome != Outcome::kDone) return outcome;
       return Stopped(
           target_.repository->MarkEnvironmentStale(context.generation));
     }

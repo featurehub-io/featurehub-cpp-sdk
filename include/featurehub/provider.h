@@ -32,7 +32,8 @@ struct ProviderOptions {
   // With a client-evaluated key, one containing a '*', every flag is evaluated
   // here for its own context: a server that handles many users needs one. A
   // server-evaluated key is for one user, one provider and one context, never
-  // more.
+  // more: another user's context, going by the targeting key, is refused with
+  // INVALID_CONTEXT. One without a targeting key is an anonymous user's.
   std::string api_key;
 
   // Streaming, unless there is a poll interval (FEATUREHUB_CONNECT_TYPE).
@@ -89,8 +90,9 @@ struct ProviderOptions {
 
 enum class ProviderEventType {
   kReady,
-  // Initialisation failed: not ready in time (kGeneral; kReady follows if the
-  // features do arrive), or rejected (kProviderFatal).
+  // Initialisation failed: not ready in time, or the only request failed with a
+  // poll interval of 0 (kGeneral; kReady follows if the features do arrive), or
+  // rejected (kProviderFatal).
   kError,
   // The connection has stopped for good. Flags still resolve, from the last
   // features.
@@ -169,9 +171,9 @@ class FeatureHubProvider : public openfeature::FeatureProvider {
   // For when the attributes of a server-evaluated key's one user change:
   // fetches the context's features, if they are not held, and waits for them.
   // Resolving a flag does this too; this one also asks again if an earlier
-  // request for the same context failed. Not for changing to another user:
-  // shut this provider down, and create a new one. Does nothing with a
-  // client-evaluated key.
+  // request for the same context failed. Another user is refused, with
+  // InvalidArgument: shut this provider down, and create a new one. Does nothing
+  // with a client-evaluated key.
   absl::Status SetContext(const openfeature::EvaluationContext& ctx);
 
  private:

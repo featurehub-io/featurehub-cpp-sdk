@@ -1,0 +1,148 @@
+#include <gmock/gmock.h>
+#include <gtest/gtest.h>
+
+#include "absl/strings/str_cat.h"
+#include "featurehub/feature_updater.h"
+#include "test/provider_util.h"
+
+// Nothing secret is logged, or in an error or event message
+// (featurehub-protocol.yaml request_url.in_logs, conformance urls-in-logs).
+namespace featurehub::testing {
+namespace {
+
+using nlohmann::json;
+
+class LogsTest : public ::testing::Test {
+ protected:
+  void Add(std::string_view text) {
+    const std::lock_guard<std::mutex> lock(mutex_);
+    absl::StrAppend(&text_, text, "\n");
+  }
+  void ExpectNoSecrets() {
+    const std::lock_guard<std::mutex> lock(mutex_);
+    for (const char* const secret :
+         {"pastry-password", "token", "ling-secret", "apiKey", "contextSha",
+          "isaan-snack", "userkey", "http://"}) {
+      EXPECT_EQ(text_.find(secret), std::string::npos)
+          << secret << " is in: " << text_;
+    }
+  }
+  // Runs a provider against a URL, and collects all that it says.
+  void Run(const std::string& url, ConnectMode mode, const std::string& key,
+           std::chrono::milliseconds wait) {
+    ProviderOptions options;
+    options.edge_url = url;
+    options.api_key = key;
+    options.mode = mode;
+    if (mode != ConnectMode::kStreaming) options.poll_interval = 0ms;
+    options.reconnect_policy.network_delay = 100ms;
+    options.wait_for_ready = wait;
+    options.log = [this](LogLevel, std::string_view message) { Add(message); };
+    auto created = FeatureHubProvider::Create(options);
+    if (!created.ok()) return Add(created.status().message());
+    FeatureHubProvider& provider = **created;
+    provider.AddEventListener(
+        [this](const ProviderEvent& event) { Add(event.message); });
+    const auto user = openfeature::EvaluationContext::Builder()
+                          .WithTargetingKey("ling")
+                          .WithAttribute("snack", "isaan-snack")
+                          .Build();
+    Add(provider.Init(user).message());
+    const auto details = *provider.GetStringEvaluation("kwong", "d", user);
+    Add(details->GetErrorMessage().value_or(""));
+    EXPECT_TRUE(provider.Shutdown().ok());
+  }
+  void Update(const std::string& url) {
+    FeatureUpdaterOptions options;
+    options.edge_url = url;
+    options.api_key = "default/isaan/ling-secret";
+    const auto updater = FeatureUpdater::Create(options);
+    if (!updater.ok()) return Add(updater.status().message());
+    FeatureUpdate update;
+    update.value = "tofu";
+    Add(updater->Update("kwong", update).message);
+  }
+
+  std::mutex mutex_;
+  std::string text_;
+};
+
+std::string Secret(const std::string& url) {
+  return "http://ling:pastry-password@" + url.substr(7) + "/edge?token=1";
+}
+
+TEST_F(LogsTest, Requests) {
+  for (const int status : {200, 204, 302, 403, 503}) {
+    TestServer server([status](const Request& request, int, TestServer::Reply& r) {
+      const std::string url = "http://" + request.Header("host") + request.target;
+      r.Send(status, url, "Content-Type: " + url + "\r\nLocation: " + url + "\r\n");
+    });
+    for (const ConnectMode mode :
+         {ConnectMode::kStreaming, ConnectMode::kActivePolling}) {
+      Run(Secret(server.url()), mode, "default/isaan/ling-secret", 50ms);
+    }
+    Update(Secret(server.url()));
+  }
+  for (const std::string url :
+       {"http://ling:pastry-password@127.0.0.1:1/?token=1",
+        "http://ling:pastry-password@127.0.0.1:pastry-password/?token=1",
+        "http://ling:pastry-password@[token/?token=1",
+        "http://ling:pastry password@no such host/?token=1",
+        "http://ling:x@pastry-password@token.invalid/?token=1"}) {
+    for (const ConnectMode mode :
+         {ConnectMode::kStreaming, ConnectMode::kPassivePolling}) {
+      Run(url, mode, "default/isaan/ling-secret*orm", 200ms);
+    }
+    Update(url);
+  }
+  ExpectNoSecrets();
+}
+
+// An answer that repeats the request's URL.
+TEST_F(LogsTest, DamagedAnswers) {
+  const auto feature = [](const char* field, const char* missing,
+                          const std::string& url) {
+    json damaged = Feature("1", "kwong", 1, "STRING", "pastry");
+    damaged[field] = url;
+    damaged.erase(missing);
+    return json::array({damaged});
+  };
+  std::vector<std::function<std::string(const std::string&)>> bodies = {
+      [](const std::string& url) { return url; },
+      [](const std::string& url) { return json::array({url}).dump(); },
+      [](const std::string& url) { return Body(url); }};
+  for (const char* const field : {"id", "key", "version", "type", "value", "l"}) {
+    for (const char* const missing : {"none", "id", "version", "type", "value"}) {
+      if (std::string_view(missing) != "none" && std::string_view(field) != "key") {
+        continue;
+      }
+      bodies.emplace_back([=](const std::string& url) {
+        return Body(feature(field, missing, url));
+      });
+      bodies.emplace_back([=](const std::string& url) {
+        return feature(field, missing, url).dump();
+      });
+    }
+  }
+  for (const auto& body : bodies) {
+    for (const bool streaming : {true, false}) {
+      TestServer server([&](const Request& request, int, TestServer::Reply& r) {
+        const std::string text =
+            body("http://" + request.Header("host") + request.target);
+        if (!streaming) return r.Send(200, text);
+        r.Stream();
+        for (const char* const name : {"features", "feature", "delete_feature",
+                                       "config", "ack", "failure"}) {
+          r.Event(name, text);
+        }
+      });
+      Run(Secret(server.url()),
+          streaming ? ConnectMode::kStreaming : ConnectMode::kActivePolling,
+          "default/isaan/ling-secret", 30ms);
+    }
+  }
+  ExpectNoSecrets();
+}
+
+}  // namespace
+}  // namespace featurehub::testing

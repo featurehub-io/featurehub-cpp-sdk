@@ -163,6 +163,17 @@ class Connection {
   Clock::time_point deadline_;
 };
 
+// Without its text, which can repeat what it was sent.
+absl::Status UnexpectedAnswer(std::string_view line) {
+  for (const std::string_view kind : {"SERVER_ERROR", "CLIENT_ERROR", "ERROR"}) {
+    if (absl::StartsWith(line, kind)) {
+      return absl::UnavailableError(
+          absl::StrCat("Memcache answered with ", kind));
+    }
+  }
+  return absl::UnavailableError("an unexpected answer from Memcache");
+}
+
 // One item: a second for the SHA could not be written together with it.
 class MemcacheBackend : public SharedBackend {
  public:
@@ -222,13 +233,13 @@ class MemcacheBackend : public SharedBackend {
     size_t size = 0;
     if (fields.size() != 5 || fields[0] != "VALUE" ||
         !absl::SimpleAtoi(fields[3], &size) || size > kLargestItem) {
-      return absl::UnavailableError(*line);
+      return UnexpectedAnswer(*line);
     }
     const absl::StatusOr<std::string> value = connection_.Bytes(size + 2);
     if (!value.ok()) return value.status();
     line = connection_.Line();
     if (!line.ok()) return line.status();
-    if (*line != "END") return absl::UnavailableError(*line);
+    if (*line != "END") return UnexpectedAnswer(*line);
     // Kept even if the features cannot be read, so that they can be replaced.
     token_ = fields[4];
     stored.features =
@@ -256,7 +267,7 @@ class MemcacheBackend : public SharedBackend {
       connection_.Close();  // some versions do not read the rest of it
       return Written::kTooLarge;
     }
-    return absl::UnavailableError(*line);
+    return UnexpectedAnswer(*line);
   }
 
   const MemcacheStoreOptions options_;

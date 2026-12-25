@@ -84,6 +84,16 @@ class FeatureRepository::Impl {
   std::atomic<uint64_t> failed_polls{0};
   std::atomic<uint64_t> failed_polls_when_asked{0};
 
+  // How many are waiting for features now.
+  std::atomic<int> waiting{0};
+  // The only request for a context's features has failed, so waiting for them
+  // is no use; and it is being made again after all.
+  void GiveUp(uint64_t generation);
+  void TryAgain();
+  bool gave_up() const;
+  // Whether FeatureHub, not a store, has ever sent a full set.
+  bool has_source_set() const;
+
   Evaluation Evaluate(
       std::string_view key, const internal::Attributes& context,
       const std::vector<std::shared_ptr<ValueInterceptor>>& interceptors) const;
@@ -102,6 +112,12 @@ class FeatureRepository::Impl {
   NotifyResult NotifySet(const nlohmann::json& features, SetKind kind,
                          std::optional<uint64_t> generation,
                          std::optional<uint64_t> after_update);
+  bool GaveUpLocked() const {
+    return given_up_generation_ == context_.generation;
+  }
+  // What a store's full set makes of the features held.
+  Features MergeStored(std::map<std::string, FeatureState> incoming,
+                       const std::vector<FeatureState>& stored) const;
   void PublishRaw(RawUpdate::Kind kind, const nlohmann::json& payload);
   void SetReadiness(Readiness readiness);
   // Nothing more will be fetched: if a change back to the context whose
@@ -130,6 +146,7 @@ class FeatureRepository::Impl {
   uint64_t held_generation_ = 0;
   // The context of the last full set that was not a store's.
   std::optional<uint64_t> source_generation_;
+  std::optional<uint64_t> given_up_generation_;
 
   int next_listener_ = 1;
   internal::Listeners<ReadinessListener> readiness_listeners_;

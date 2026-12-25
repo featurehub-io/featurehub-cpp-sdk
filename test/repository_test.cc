@@ -271,6 +271,125 @@ TEST_F(RepositoryTest, AStoresRenameAfterAContextChange) {
   EXPECT_TRUE(Value("new").is_null());
 }
 
+// Conformance new-context-older-version.
+TEST_F(RepositoryTest, ANewContextsFullSetReplacesWhateverTheVersions) {
+  for (const FeatureSource source :
+       {FeatureSource::kFeatureHub, FeatureSource::kStore}) {
+    ChangeContext("char-siu");
+    repository_.NotifyFeatures(
+        json::array({Feature("1", "kwong", 9, "STRING", "char-siu")}));
+    ChangeContext("mango");
+    repository_.NotifyFeatures(
+        json::array({Feature("1", "kwong", 4, "STRING", "mango")}), source);
+    EXPECT_EQ(Value("kwong"), "mango");
+    repository_.NotifyFeatures(
+        json::array({Feature("1", "kwong", 3, "STRING", "juad")}), source);
+    EXPECT_EQ(Value("kwong"), "mango");
+  }
+}
+
+// One that came before any full set was the earlier context's too.
+TEST_F(RepositoryTest, ASingleFeatureOfAnEarlierContextIsForgotten) {
+  ChangeContext("char-siu");
+  repository_.NotifyFeature(Feature("1", "kwong", 9, "STRING", "char-siu"));
+  ChangeContext("mango");
+  repository_.NotifyFeatures(
+      json::array({Feature("1", "kwong", 4, "STRING", "mango")}));
+  EXPECT_EQ(Value("kwong"), "mango");
+}
+
+// Conformance context-changed-by-a-listener.
+TEST_F(RepositoryTest, AListenerThatChangesTheContext) {
+  for (const bool readiness : {true, false}) {
+    FeatureRepository repository;
+    const auto change = [&repository](const std::string& snack) {
+      return repository.impl().ChangeContext(
+          {{"userkey", {false, {"ling"}}}, {"snack", {false, {snack}}}});
+    };
+    change("char-siu");
+    if (readiness) {
+      repository.AddReadinessListener([&](Readiness) { change("mango"); });
+    } else {
+      repository.NotifyFeatures(
+          json::array({Feature("1", "kwong", 1, "STRING", "first")}));
+      repository.AddFeaturesChangedListener([&](const auto&) { change("mango"); });
+    }
+    repository.NotifyFeatures(
+        json::array({Feature("1", "kwong", 9, "STRING", "char-siu")}));
+    EXPECT_EQ(repository.readiness(), Readiness::kStale);
+    EXPECT_FALSE(repository.impl().WaitForFeatures(
+        std::chrono::steady_clock::now() + std::chrono::milliseconds(20)));
+    repository.NotifyFeatures(
+        json::array({Feature("1", "kwong", 2, "STRING", "mango")}));
+    EXPECT_EQ(repository.readiness(), Readiness::kReady);
+    EXPECT_EQ(repository.impl().Evaluate("kwong", {}, {}).value, "mango");
+  }
+}
+
+// transport.context_of_features.changed_back: each change counts on its own.
+TEST_F(RepositoryTest, AContextChangedAndChangedBack) {
+  ChangeContext("char-siu");
+  const uint64_t first = repository_.CurrentContext().generation;
+  ChangeContext("mango");
+  ChangeContext("char-siu");
+  EXPECT_EQ(repository_.NotifyFeatures(
+                json::array({Feature("1", "kwong", 1, "STRING", "late")}),
+                FeatureSource::kFeatureHub, first),
+            NotifyResult::kSuperseded);
+  EXPECT_EQ(repository_.readiness(), Readiness::kNotReady);
+}
+
+// renamed_feature.versions and swapped_keys.
+TEST_F(RepositoryTest, SwappedKeys) {
+  const auto pair = [](int one, int two, bool swapped) {
+    return json::array({Feature("1", swapped ? "b" : "a", one, "STRING", "ling"),
+                        Feature("2", swapped ? "a" : "b", two, "STRING", "orm")});
+  };
+  const auto expect = [](FeatureRepository& r, const char* a, const char* b) {
+    EXPECT_EQ(r.impl().Evaluate("a", {}, {}).value, a);
+    EXPECT_EQ(r.impl().Evaluate("b", {}, {}).value, b);
+  };
+  {
+    // FeatureHub's set says which key each has, whatever the versions.
+    FeatureRepository repository;
+    repository.NotifyFeatures(pair(5, 5, false));
+    repository.NotifyFeatures(pair(1, 7, true));
+    expect(repository, "orm", "ling");
+  }
+  for (const bool reversed : {false, true}) {
+    const auto stored = [&](int one, int two) {
+      json set = pair(one, two, true);
+      if (reversed) std::reverse(set.begin(), set.end());
+      return set;
+    };
+    FeatureRepository repository;
+    repository.NotifyFeatures(pair(1, 5, false), FeatureSource::kStore);
+    // A lower version is rejected, and then the other has no key to go to.
+    repository.NotifyFeatures(stored(2, 4), FeatureSource::kStore);
+    expect(repository, "ling", "orm");
+    // Each frees the other's key, though 2 is lower than the 5 that has it.
+    repository.NotifyFeatures(stored(2, 6), FeatureSource::kStore);
+    expect(repository, "orm", "ling");
+  }
+}
+
+// Conformance version-not-a-number.
+TEST_F(RepositoryTest, AVersionThatIsNotANumber) {
+  for (const FeatureSource source :
+       {FeatureSource::kFeatureHub, FeatureSource::kStore}) {
+    for (const json& version : {json("kwong"), json("5"), json(nullptr)}) {
+      FeatureRepository repository;
+      json orm = Feature("2", "orm", 1, "STRING", "uni");
+      orm["version"] = version;
+      repository.NotifyFeatures(
+          json::array({Feature("1", "ling", 2, "STRING", "tofu"), orm}), source);
+      EXPECT_EQ(repository.impl().Evaluate("ling", {}, {}).value, "tofu");
+      EXPECT_EQ(repository.NotifyFeature(orm), NotifyResult::kInvalid);
+      EXPECT_EQ(repository.impl().Evaluate("orm", {}, {}).feature, nullptr);
+    }
+  }
+}
+
 TEST_F(RepositoryTest, RenamedToAKeyInUse) {
   const json held = json::array({Feature("1", "old", 1, "STRING", "uni"),
                                  Feature("2", "new", 5, "STRING", "chago")});

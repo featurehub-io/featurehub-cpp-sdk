@@ -1,0 +1,151 @@
+#include <gmock/gmock.h>
+#include <gtest/gtest.h>
+
+#include "test/provider_util.h"
+
+// A provider that sends its context is for one user, and refuses another
+// (featurehub-protocol.yaml one_user_enforced, conformance
+// another-user-refused).
+namespace featurehub::testing {
+namespace {
+
+using ::testing::HasSubstr;
+using ::testing::Not;
+using nlohmann::json;
+using openfeature::ErrorCode;
+using openfeature::EvaluationContext;
+
+void Who(const Request& request, int, TestServer::Reply& r) {
+  r.Send(200, Body(json::array({Feature("1", "who", 1, "STRING",
+                                        request.Header("x-featurehub"))})));
+}
+
+EvaluationContext Anonymous() {
+  return EvaluationContext::Builder().WithAttribute("snack", "mango").Build();
+}
+
+ErrorCode ErrorOf(FeatureHubProvider& provider, const EvaluationContext& ctx) {
+  const auto details = *provider.GetStringEvaluation("who", "d", ctx);
+  EXPECT_THAT(std::string(details->GetErrorMessage().value_or("")),
+              Not(::testing::AnyOf(HasSubstr("sirilak"), HasSubstr("kornaphat"),
+                                   HasSubstr("Sirilak"))));
+  return details->GetErrorCode().value_or(ErrorCode::kGeneral);
+}
+
+void ExpectRefused(FeatureHubProvider& provider, const TestServer& server,
+                   const EvaluationContext& other) {
+  const int requests = server.request_count();
+  EXPECT_EQ(ErrorOf(provider, other), ErrorCode::kInvalidContext);
+  const absl::Status status = provider.SetContext(other);
+  EXPECT_EQ(status.code(), absl::StatusCode::kInvalidArgument);
+  EXPECT_THAT(std::string(status.message()), HasSubstr("create a new one"));
+  EXPECT_THAT(std::string(status.message()), Not(HasSubstr("sirilak")));
+  EXPECT_THAT(std::string(status.message()), Not(HasSubstr("kornaphat")));
+  EXPECT_TRUE(provider.IsReady());
+  EXPECT_EQ(server.request_count(), requests);
+}
+
+TEST(OneUser, AnotherIsRefused) {
+  TestServer server(Who);
+  const auto provider = Make(PollingOptions(server, 60s, kServerKey));
+  EventLog log(*provider);
+  ASSERT_TRUE(provider->Init(User("sirilak")).ok());
+  // Another, one in another case, a sign-out, and no attributes at all.
+  for (const EvaluationContext& other :
+       {User("kornaphat"), User("Sirilak"), User(""), Anonymous(),
+        EvaluationContext::Builder().Build()}) {
+    ExpectRefused(*provider, server, other);
+    EXPECT_EQ(Read(*provider, "who", User("sirilak")), "userkey=sirilak");
+  }
+  EXPECT_FALSE(provider->Init(User("kornaphat")).ok());  // for another domain
+  EXPECT_TRUE(provider->Init(EvaluationContext::Builder().Build()).ok());
+  EXPECT_EQ(server.request_count(), 1);
+  EXPECT_EQ(log.events(), std::vector<std::string>{"READY"});
+
+  // That user's own attributes can change.
+  const auto eating = EvaluationContext::Builder()
+                          .WithTargetingKey("sirilak")
+                          .WithAttribute("snack", "mango")
+                          .Build();
+  EXPECT_TRUE(provider->SetContext(eating).ok());
+  EXPECT_EQ(Read(*provider, "who", eating), "snack=mango,userkey=sirilak");
+
+  // Started again, it may be for another.
+  ASSERT_TRUE(provider->Shutdown().ok());
+  ASSERT_TRUE(provider->Init(User("kornaphat")).ok());
+  EXPECT_EQ(Read(*provider, "who", User("kornaphat")), "userkey=kornaphat");
+}
+
+// Often only a global context is known then.
+TEST(OneUser, IsTheFirstResolutionsIfInitialisedWithNone) {
+  TestServer server(Who);
+  const auto provider = Make(PollingOptions(server, 60s, kServerKey));
+  ASSERT_TRUE(provider->Init(Anonymous()).ok());
+  EXPECT_EQ(Read(*provider, "who", User("sirilak")), "userkey=sirilak");
+  ExpectRefused(*provider, server, User("kornaphat"));
+}
+
+TEST(OneUser, IsTheFirstResolutionsThoughNotReady) {
+  std::atomic<bool> down{true};
+  TestServer server([&down](const Request& request, int n, TestServer::Reply& r) {
+    down ? r.Send(503) : Who(request, n, r);
+  });
+  ProviderOptions options = PollingOptions(server, 50ms, kServerKey);
+  options.wait_for_ready = 100ms;
+  const auto provider = Make(options);
+  ASSERT_FALSE(provider->Init(EvaluationContext::Builder().Build()).ok());
+  EXPECT_EQ(ErrorOf(*provider, User("sirilak")), ErrorCode::kProviderNotReady);
+  EXPECT_EQ(ErrorOf(*provider, User("kornaphat")), ErrorCode::kInvalidContext);
+  down = false;
+  EXPECT_TRUE(Eventually([&] {
+    return Read(*provider, "who", User("sirilak")) == "userkey=sirilak";
+  }));
+}
+
+TEST(OneUser, AnAnonymousOneCannotSignIn) {
+  TestServer server(Who);
+  const auto provider = Make(PollingOptions(server, 60s, kServerKey));
+  ASSERT_TRUE(provider->Init(Anonymous()).ok());
+  EXPECT_EQ(Read(*provider, "who", Anonymous()), "snack=mango");
+  ExpectRefused(*provider, server, User("sirilak"));
+  EXPECT_NE(ErrorOf(*provider, User("")), ErrorCode::kInvalidContext);
+}
+
+TEST(OneUser, IsAlsoACustomTransportsThatIsSentTheContext) {
+  struct Source : Transport {
+    explicit Source(std::shared_ptr<FeatureRepository> r)
+        : repository(std::move(r)) {}
+    void Start() override { ContextChanged(); }
+    void ContextChanged() override {
+      repository->NotifyFeatures(json::array(
+          {Feature("1", "who", 1, "STRING",
+                   repository->CurrentContext().header)}));
+    }
+    void Close() override {}
+    std::shared_ptr<FeatureRepository> repository;
+  };
+  ProviderOptions options;
+  options.log = [](LogLevel, std::string_view) {};
+  options.send_context = true;
+  options.transport_factory = [](const TransportTarget& target) {
+    return std::make_unique<Source>(target.repository);
+  };
+  const auto provider = Make(options);
+  ASSERT_TRUE(provider->Init(User("sirilak")).ok());
+  EXPECT_EQ(ErrorOf(*provider, User("kornaphat")), ErrorCode::kInvalidContext);
+  EXPECT_EQ(Read(*provider, "who", User("sirilak")), "userkey=sirilak");
+}
+
+TEST(OneUser, DoesNotApplyToAClientEvaluatedKey) {
+  TestServer server(Who);
+  const auto provider = Make(PollingOptions(server, 60s, kClientKey));
+  ASSERT_TRUE(provider->Init(User("sirilak")).ok());
+  for (const char* const user : {"sirilak", "kornaphat", ""}) {
+    const auto details = *provider->GetStringEvaluation("who", "d", User(user));
+    EXPECT_FALSE(details->GetErrorCode()) << user;
+    EXPECT_TRUE(provider->SetContext(User(user)).ok());
+  }
+}
+
+}  // namespace
+}  // namespace featurehub::testing
