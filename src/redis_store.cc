@@ -3,6 +3,7 @@
 #include <hiredis/hiredis.h>
 #include <sys/time.h>
 
+#include <algorithm>
 #include <exception>
 #include <initializer_list>
 #include <string_view>
@@ -29,6 +30,19 @@ using Reply = std::unique_ptr<redisReply, FreeReply>;
 std::optional<std::string> TextOf(const redisReply& reply) {
   if (reply.type != REDIS_REPLY_STRING) return std::nullopt;
   return std::string(reply.str, reply.len);
+}
+
+// What kind of error Redis answered with (WRONGPASS, say). Not its text, which
+// can repeat the command it was sent, a password included.
+std::string ErrorOf(const redisReply& reply) {
+  const std::string_view text(reply.str, reply.len);
+  const std::string_view kind = text.substr(0, text.find(' '));
+  const bool known =
+      !kind.empty() && std::all_of(kind.begin(), kind.end(), [](char c) {
+        return c >= 'A' && c <= 'Z';
+      });
+  return absl::StrCat("Redis answered with an error", known ? ": " : "",
+                      known ? kind : "");
 }
 
 // The features in <key>, and their SHA in <key>_sha.
@@ -92,7 +106,7 @@ class RedisBackend : public SharedBackend {
     for (size_t i = 0; i < (*reply)->elements; ++i) {
       const redisReply& set = *(*reply)->element[i];
       if (set.type == REDIS_REPLY_ERROR) {
-        return Fail(std::string(set.str, set.len));
+        return Fail(ErrorOf(set));
       }
     }
     return Written::kYes;
@@ -174,7 +188,7 @@ class RedisBackend : public SharedBackend {
                          data.data(), sizes.data())));
     if (reply == nullptr) return Fail(std::string(context_->errstr));
     if (reply->type == REDIS_REPLY_ERROR) {
-      return Fail(std::string(reply->str, reply->len));
+      return Fail(ErrorOf(*reply));
     }
     return reply;
   }

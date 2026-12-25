@@ -1,4 +1,5 @@
 #include <arpa/inet.h>
+#include <gmock/gmock.h>
 #include <gtest/gtest.h>
 #include <hiredis/hiredis.h>
 #include <sys/socket.h>
@@ -237,6 +238,48 @@ TEST(RedisStore, OutOfReach) {
   const auto provider = Make(options);
   ASSERT_TRUE(provider->Init(User("ling")).ok());
   EXPECT_EQ(Read(*provider, "kwong", User("ling")), "pastry");
+}
+
+// An old Redis repeats a command it does not know, the password included.
+TEST(RedisStore, ErrorsDoNotRepeatThePassword) {
+  const int listener = ::socket(AF_INET, SOCK_STREAM, 0);
+  sockaddr_in address{};
+  address.sin_family = AF_INET;
+  address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  socklen_t length = sizeof(address);
+  ASSERT_EQ(::bind(listener, reinterpret_cast<sockaddr*>(&address), length), 0);
+  ASSERT_EQ(::listen(listener, 1), 0);
+  ::getsockname(listener, reinterpret_cast<sockaddr*>(&address), &length);
+  std::thread redis_server([listener] {
+    const int client = ::accept(listener, nullptr, nullptr);
+    char buffer[1024];
+    (void)::recv(client, buffer, sizeof(buffer), 0);
+    const std::string error = "-ERR unknown command 'AUTH pastry-password'\r\n";
+    (void)::send(client, error.data(), error.size(), 0);
+    ::close(client);
+  });
+  std::mutex mutex;
+  std::string text;
+  RedisStoreOptions redis;
+  redis.host = "127.0.0.1";
+  redis.port = ntohs(address.sin_port);
+  redis.password = "pastry-password";
+  FeatureStoreTarget target;
+  target.repository = std::make_shared<FeatureRepository>();
+  target.api_key = kClientKey;
+  target.environment_id = "isaan";
+  target.client_evaluated = true;
+  target.log = [&](LogLevel, std::string_view message) {
+    const std::lock_guard<std::mutex> lock(mutex);
+    text += message;
+  };
+  const auto store = *RedisFeatureStore::Create(redis);
+  ASSERT_TRUE(store->Attach(target).ok());
+  store->Close();
+  redis_server.join();
+  ::close(listener);
+  EXPECT_THAT(text, ::testing::HasSubstr("ERR"));
+  EXPECT_THAT(text, ::testing::Not(::testing::HasSubstr("pastry-password")));
 }
 
 TEST(RedisStore, AHookThatThrows) {

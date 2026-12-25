@@ -8,6 +8,8 @@ add_executable(featurehub_test
   golden_fixture_test.cc
   js_test.cc
   polling_test.cc
+  logs_test.cc
+  one_user_test.cc
   provider_test.cc
   regex_semver_test.cc
   repository_test.cc

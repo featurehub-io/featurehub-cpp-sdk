@@ -81,8 +81,9 @@ class StreamingTransport::Worker {
     if (event_id_generation_ != context.generation) {
       // The id was for another context's features: with it, Edge would say
       // there is nothing new.
+      // Nor is one kept until there is a full set for this one.
       event_id_.clear();
-      lost_event_ = false;
+      lost_event_ = true;
       event_id_generation_ = context.generation;
     }
     HttpRequest request;
@@ -152,8 +153,7 @@ class StreamingTransport::Worker {
     const std::string reason =
         status_failed ? absl::StrCat("HTTP ", status)
         : status == 200 && !opened
-            ? absl::StrCat("the response is not an event stream, but ",
-                           content_type)
+            ? "the response is not an event stream"
         : response.error.empty() ? "the stream ended"
                                  : response.error;
     if (target_.reconnect_policy.max_attempts &&

@@ -114,12 +114,19 @@ with. A server that handles requests for many users needs one.
 A **server-evaluated** key is for one user, one provider and one context, never
 more. FeatureHub evaluates the features for that user, so it suits a process that
 acts for one, such as a desktop application. If another user signs in, shut the
-provider down and create a new one.
+provider down and create a new one: the provider refuses another user's context,
+with `INVALID_CONTEXT`, and goes on serving its own.
+
+The targeting key says who the user is. The first flag you read decides it, or
+OpenFeature's global context if that has a targeting key when the provider is
+registered. So give the user's targeting key each time you read a flag: without
+one the user is anonymous, and the real one is then refused, as is signing in or
+out on the same provider.
 
 The user's own attributes can change, such as when they upgrade their plan. Call
 `SetContext` with the new ones, which fetches the features again and waits for
 them. It also asks again after a failure. Reading a flag with the new attributes
-fetches them too.
+fetches and waits for them too.
 
 ## Streaming or polling
 
@@ -137,7 +144,8 @@ options.poll_interval = std::chrono::seconds(30);
 | `kPassivePolling` | Fetches when a flag is read, if the features are older than the interval. |
 
 An interval is at least 5 seconds, or 0 to fetch once and never again. FeatureHub
-can ask for a different interval, which then applies.
+can ask for a different interval, which then applies. With 0, a request that fails
+is not made again, so initialisation fails at once; `SetContext` makes a new one.
 
 ## Configuration
 
@@ -197,7 +205,7 @@ key. A server-evaluated key is for [one user](#which-api-key).
 | `FLAG_NOT_FOUND` | There is no such feature. |
 | `TYPE_MISMATCH` | The feature is of another type, or an integer was asked for and the number is not whole. |
 | `PARSE_ERROR` | A JSON feature's value is not valid JSON. |
-| `INVALID_CONTEXT` | The context has a value FeatureHub cannot represent. |
+| `INVALID_CONTEXT` | The context has a value FeatureHub cannot represent, or is another user's and the key is server-evaluated. |
 
 Object flags read `JSON` features whose value is a JSON object. Flag metadata has
 the feature's properties, with `featureVersion` and `featureType`.
@@ -217,7 +225,7 @@ The OpenFeature C++ SDK has no provider events yet, so listen on the provider:
 | Event | When |
 |---|---|
 | `kReady` | The first features arrived. |
-| `kError` | They did not arrive within `wait_for_ready`, or FeatureHub rejected the connection. |
+| `kError` | They did not arrive within `wait_for_ready`, the only request failed (with a poll interval of 0), or FeatureHub rejected the connection. |
 | `kStale` | The connection stopped for good. Flags still resolve, from the last features. |
 | `kConfigurationChanged` | Features were added, removed or changed. |
 
