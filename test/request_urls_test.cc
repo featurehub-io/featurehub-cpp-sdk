@@ -50,10 +50,13 @@ Requests Send(const TestServer& server, const std::string& edge_url,
   const std::string to = "::" + server.url().substr(std::string("http://").size());
   const std::unique_ptr<curl_slist, void (*)(curl_slist*)> connect_to(
       curl_slist_append(nullptr, to.c_str()), curl_slist_free_all);
-  const auto configure_curl = [&connect_to](void* curl) {
-    curl_easy_setopt(static_cast<CURL*>(curl), CURLOPT_CONNECT_TO,
-                     connect_to.get());
-  };
+  std::function<void(void*)> configure_curl;
+  if (edge_url.rfind(server.url(), 0) != 0) {
+    configure_curl = [&connect_to](void* curl) {
+      curl_easy_setopt(static_cast<CURL*>(curl), CURLOPT_CONNECT_TO,
+                       connect_to.get());
+    };
+  }
   ProviderOptions options = PollingOptions(server, 0ms, api_key);
   options.edge_url = edge_url;
   options.configure_curl = configure_curl;
@@ -115,8 +118,8 @@ TEST(RequestUrls, Fixture) {
 // request_url.sent_as_built, for the path: libcurl removes "." and ".." parts.
 TEST(RequestUrls, ThePathIsSentAsItIs) {
   TestServer server(Answer);
-  // In uppercase, as newer versions of libcurl make a path's escapes.
-  const std::string path = "/omu%7E/./isaan/../%6Bwong";
+  // Newer versions of libcurl make a path's escapes uppercase.
+  const std::string path = "/omu%7e/./isaan/../%6bwong";
   const Requests sent =
       Send(server, server.url() + path, kClientKey, "..", User("orm"));
   EXPECT_EQ(sent.poll.target,
@@ -125,6 +128,29 @@ TEST(RequestUrls, ThePathIsSentAsItIs) {
   EXPECT_EQ(sent.stream.target,
             path + "/features/default/isaan/ling*orm?contextSha=0&sdk_version=2");
   EXPECT_EQ(sent.update.target, path + "/features/default/isaan/ling*orm/..");
+}
+
+// An HTTP proxy is asked for the whole URL, not for a path it cannot place.
+TEST(RequestUrls, AProxyIsSentTheWholeUrl) {
+  TestServer proxy(Answer);
+  const std::string base = "http://edge.example.com/omu%7e";
+  FeatureUpdaterOptions options;
+  options.edge_url = base;
+  options.api_key = kClientKey;
+  options.proxy = proxy.url();
+  EXPECT_TRUE(
+      FeatureUpdater::Create(options)->Update("kwong", {json(true)}).success());
+  options.proxy.clear();
+  ::setenv("http_proxy", proxy.url().c_str(), 1);
+  EXPECT_TRUE(
+      FeatureUpdater::Create(options)->Update("kwong", {json(true)}).success());
+  ::unsetenv("http_proxy");
+  const auto requests = proxy.requests();
+  ASSERT_EQ(requests.size(), 2);
+  for (const auto& request : requests) {
+    EXPECT_EQ(request.target.rfind("http://edge.example.com/omu%7", 0), 0)
+        << request.target;
+  }
 }
 
 }  // namespace

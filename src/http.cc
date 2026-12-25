@@ -3,6 +3,7 @@
 #include <curl/curl.h>
 
 #include <algorithm>
+#include <cstdlib>
 #include <optional>
 
 #include "absl/strings/ascii.h"
@@ -18,6 +19,38 @@ namespace featurehub::internal {
 namespace {
 
 using Clock = std::chrono::steady_clock;
+
+bool HasEnvironment(const char* name) {
+  const char* const value = std::getenv(name);
+  return value != nullptr && *value != '\0';
+}
+
+// The path and query to send if libcurl would change them, or "". Newer
+// versions make the escapes in a path uppercase (%7e as %7E).
+std::string TargetToKeep(const HttpRequest& request) {
+  const std::string& url = request.url;
+  const size_t scheme = url.find("://");
+  if (scheme == std::string::npos) return "";
+  const size_t path = url.find_first_of("/?", scheme + 3);
+  if (path == std::string::npos || url[path] != '/') return "";
+  const size_t end = std::min(url.find('?', path), url.size());
+  bool changes = false;
+  for (size_t i = path; i + 2 < end; ++i) {
+    if (url[i] == '%' && (absl::ascii_islower(url[i + 1]) ||
+                          absl::ascii_islower(url[i + 2]))) {
+      changes = true;
+    }
+  }
+  if (!changes) return "";
+  // For http, a proxy has to be sent the whole URL, and only libcurl knows
+  // whether it will use one. The path it sends then means the same.
+  const bool may_use_proxy =
+      !request.proxy.empty() || request.configure_curl ||
+      HasEnvironment("http_proxy") || HasEnvironment("all_proxy") ||
+      HasEnvironment("ALL_PROXY");
+  if (!absl::StartsWithIgnoreCase(url, "https:") && may_use_proxy) return "";
+  return url.substr(path);
+}
 
 struct Transfer {
   HttpResponse response;
@@ -222,6 +255,9 @@ HttpResponse HttpClient::Perform(const HttpRequest& request,
 
   curl_easy_setopt(curl, CURLOPT_URL, request.url.c_str());
   curl_easy_setopt(curl, CURLOPT_PATH_AS_IS, 1L);
+  if (const std::string target = TargetToKeep(request); !target.empty()) {
+    curl_easy_setopt(curl, CURLOPT_REQUEST_TARGET, target.c_str());
+  }
 #if LIBCURL_VERSION_NUM >= 0x075500
   curl_easy_setopt(curl, CURLOPT_PROTOCOLS_STR, "http,https");
 #else
