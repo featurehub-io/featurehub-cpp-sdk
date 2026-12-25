@@ -115,7 +115,8 @@ TEST(RequestUrls, Fixture) {
 // request_url.sent_as_built, for the path: libcurl removes "." and ".." parts.
 TEST(RequestUrls, ThePathIsSentAsItIs) {
   TestServer server(Answer);
-  const std::string path = "/omu%7e/./isaan/../%6bwong";
+  // In uppercase, as newer versions of libcurl make a path's escapes.
+  const std::string path = "/omu%7E/./isaan/../%6Bwong";
   const Requests sent =
       Send(server, server.url() + path, kClientKey, "..", User("orm"));
   EXPECT_EQ(sent.poll.target,
