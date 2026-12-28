@@ -14,11 +14,18 @@ using nlohmann::json;
 
 class LogsTest : public ::testing::Test {
  protected:
+  // Libraries might write to these themselves.
+  void SetUp() override {
+    ::testing::internal::CaptureStdout();
+    ::testing::internal::CaptureStderr();
+  }
   void Add(std::string_view text) {
     const std::lock_guard<std::mutex> lock(mutex_);
     absl::StrAppend(&text_, text, "\n");
   }
   void ExpectNoSecrets() {
+    Add(::testing::internal::GetCapturedStdout());
+    Add(::testing::internal::GetCapturedStderr());
     const std::lock_guard<std::mutex> lock(mutex_);
     for (const char* const secret :
          {"pastry-password", "token", "ling-secret", "apiKey", "contextSha",

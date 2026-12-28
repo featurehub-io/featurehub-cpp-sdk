@@ -318,6 +318,16 @@ class FeatureHubProvider::Core : public std::enable_shared_from_this<Core> {
     known = std::move(user);
     return true;
   }
+  // Whether a running session can be initialised with a context. One with no
+  // user key says nothing about who the user is, and is accepted for another
+  // domain, but not after an Init that failed, if the user is known by now.
+  bool IsForInit(Session& session, const Attributes& context, bool failed) {
+    const std::string user = UserOf(context);
+    if (!user.empty()) return IsTheUser(session, context);
+    const std::lock_guard<std::mutex> lock(mutex_);
+    const std::optional<std::string>& known = UserIn(session);
+    return !failed || !known || known->empty();
+  }
   // Whether a context is refused though the provider is not running.
   bool IsAnothersWhileClosed(const Attributes& context) const {
     const std::string user = UserOf(context);
@@ -367,6 +377,11 @@ class FeatureHubProvider::Core : public std::enable_shared_from_this<Core> {
   // are not held by the deadline, or cannot be.
   bool HoldContext(Session& session, const Attributes& context,
                    Clock::time_point deadline, bool ask_again) const;
+
+  // The same for a context the application asks for: a request for it that
+  // failed is made again.
+  bool AskForContext(Session& session, const Attributes& context,
+                     Clock::time_point deadline) const;
 
   // Calls the session's transport, if it has one yet. A custom one can throw:
   // that is logged, and the features held are used.
@@ -554,8 +569,20 @@ absl::Status FeatureHubProvider::Core::Init(
     if (!mapped.ok()) return mapped.status();
     context = *std::move(mapped);
   }
-  // A provider registered for a second domain is already running.
-  std::shared_ptr<Session> current = session();
+  // A provider registered for a second domain is already running. Whether an
+  // earlier Init has failed is asked first: one that fails during this one is
+  // not asked for again.
+  std::shared_ptr<Session> current;
+  bool timed_out = false;
+  bool failed = false;
+  {
+    const std::lock_guard<std::mutex> lock(mutex_);
+    current = session_;
+    if (current != nullptr) {
+      timed_out = current->phase == Session::Phase::kTimedOut;
+      failed = timed_out || current->phase == Session::Phase::kFatal;
+    }
+  }
   if (current == nullptr) {
     absl::StatusOr<std::shared_ptr<Session>> started =
         StartSession(context, deadline);
@@ -564,9 +591,14 @@ absl::Status FeatureHubProvider::Core::Init(
   }
   if (current == nullptr) current = session();
   if (current == nullptr) return absl::CancelledError("shut down");
-  if (!config_.client_evaluated && !UserOf(context).empty() &&
-      !IsTheUser(*current, context)) {
-    return absl::InvalidArgumentError(kAnotherUser);
+  if (!config_.client_evaluated) {
+    if (!IsForInit(*current, context, failed)) {
+      return absl::InvalidArgumentError(kAnotherUser);
+    }
+    // The connection is still the last Init's, with the context of that time.
+    if (timed_out) {
+      return FinishInit(current, AskForContext(*current, context, deadline));
+    }
   }
   const Waiting waiting(*current);
   // One that failed before this began to wait is asked for again.
@@ -718,6 +750,18 @@ bool FeatureHubProvider::Core::HoldContext(Session& session,
   return repository.WaitForFeatures(deadline);
 }
 
+bool FeatureHubProvider::Core::AskForContext(Session& session,
+                                             const Attributes& context,
+                                             Clock::time_point deadline) const {
+  FeatureRepository::Impl& repository = session.repository->impl();
+  const uint64_t failed_polls = repository.failed_polls;
+  const std::unique_lock<std::timed_mutex> lock(session.context_mutex,
+                                                deadline);
+  if (!lock.owns_lock()) return false;
+  repository.failed_polls_when_asked = failed_polls;
+  return HoldContext(session, context, deadline, true);
+}
+
 absl::Status FeatureHubProvider::Core::SetContext(
     const openfeature::EvaluationContext& ctx) {
   if (config_.client_evaluated) return absl::OkStatus();
@@ -736,16 +780,7 @@ absl::Status FeatureHubProvider::Core::SetContext(
   }
   const Clock::time_point deadline =
       Clock::now() + config_.options.wait_for_ready;
-  FeatureRepository::Impl& repository = session->repository->impl();
-  const uint64_t failed_polls = repository.failed_polls;
-  const std::unique_lock<std::timed_mutex> lock(session->context_mutex,
-                                                deadline);
-  if (lock.owns_lock()) {
-    repository.failed_polls_when_asked = failed_polls;
-    if (HoldContext(*session, *context, deadline, true)) {
-      return absl::OkStatus();
-    }
-  }
+  if (AskForContext(*session, *context, deadline)) return absl::OkStatus();
   return absl::DeadlineExceededError(
       "the context's features have not arrived");
 }

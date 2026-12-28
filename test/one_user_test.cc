@@ -128,6 +128,62 @@ TEST(OneUser, IsStillTheOnlyOneAfterARestart) {
   }
 }
 
+// The same, when it is initialised again without having been shut down.
+TEST(OneUser, IsStillTheOnlyOneAfterAFailedInit) {
+  for (const auto interval : {0ms, 60'000ms}) {
+    SCOPED_TRACE(interval.count());
+    std::atomic<bool> down{true};
+    TestServer server(
+        [&down](const Request& request, int n, TestServer::Reply& r) {
+          down ? r.Send(503) : Who(request, n, r);
+        });
+    ProviderOptions options = PollingOptions(server, interval, kServerKey);
+    options.wait_for_ready = 200ms;
+    const auto provider = Make(options);
+    // Nobody is known yet, so this may be done again.
+    ASSERT_FALSE(provider->Init(Anonymous()).ok());
+    EXPECT_NE(provider->Init(Anonymous()).code(),
+              absl::StatusCode::kInvalidArgument);
+    EXPECT_EQ(ErrorOf(*provider, User("sirilak")),
+              ErrorCode::kProviderNotReady);
+
+    const int requests = server.request_count();
+    for (const EvaluationContext& other : {Anonymous(), User("kornaphat")}) {
+      EXPECT_EQ(provider->Init(other).code(),
+                absl::StatusCode::kInvalidArgument);
+    }
+    EXPECT_EQ(server.request_count(), requests);
+
+    // Its first request has the user's context, and is the only one.
+    down = false;
+    EXPECT_TRUE(provider->Init(User("sirilak")).ok());
+    EXPECT_EQ(Read(*provider, "who", User("sirilak")), "userkey=sirilak");
+    ASSERT_EQ(server.request_count(), requests + 1);
+    EXPECT_EQ(server.requests().back().Header("x-featurehub"),
+              "userkey=sirilak");
+  }
+}
+
+// The connection made at first is kept, and is told of the context.
+TEST(OneUser, CanBeGivenAfterAFailedInitWhenStreaming) {
+  TestServer server([](const Request& request, int, TestServer::Reply& r) {
+    r.Stream();
+    const std::string who = request.Header("x-featurehub");
+    if (who == "userkey=sirilak") {
+      r.Event("features",
+              json::array({Feature("1", "who", 1, "STRING", who)}).dump());
+    }
+    r.Hang();
+  });
+  ProviderOptions options = OptionsFor(server, kServerKey);
+  options.wait_for_ready = 300ms;
+  const auto provider = Make(options);
+  ASSERT_FALSE(provider->Init(Anonymous()).ok());
+  EXPECT_TRUE(provider->Init(User("sirilak")).ok());
+  EXPECT_EQ(Read(*provider, "who", User("sirilak")), "userkey=sirilak");
+  EXPECT_EQ(server.request_count(), 2);
+}
+
 TEST(OneUser, IsNobodyAfterARestartIfNoneWasEverGiven) {
   TestServer server(Who);
   const auto provider = Make(PollingOptions(server, 60s, kServerKey));

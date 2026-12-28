@@ -444,7 +444,8 @@ TEST(Polling, OneContextAskedForByManyThreadsIsOneRequest) {
       std::atomic<int> asking{0};
       TestServer server([&](const Request& request, int n, Reply& r) {
         if (!starting && n == 1) return r.Send(200, WhoBody(request));
-        if (!starting) {  // answers once every thread has asked
+        // Answers once every thread has asked: asking after a failure is new.
+        if (!starting || (failing && n == 1)) {
           Eventually([&asking] { return asking == 20; });
           r.Wait(100ms);
         }
@@ -818,6 +819,29 @@ TEST(Polling, ATimedOutRequestIsRetried) {
   options.request_timeout = 100ms;
   const auto provider = Make(options);
   EXPECT_TRUE(provider->Init(User("ling")).ok());
+}
+
+// Conformance early-context-features: a flag read and a change of the context
+// at the same time make one request between them.
+TEST(Polling, AFlagReadDuringAContextChangeDoesNotAskTwice) {
+  TestServer server([](const Request& request, int, Reply& r) {
+    std::this_thread::sleep_for(5ms);
+    r.Send(200, Body(json::array({Feature("1", "who", 1, "STRING",
+                                          request.Header("x-featurehub"))})));
+  });
+  const auto provider = Make(
+      PollingOptions(server, 60s, kServerKey, ConnectMode::kPassivePolling));
+  ASSERT_TRUE(provider->Init(Eating("mango")).ok());
+  for (int i = 0; i < 20; ++i) {
+    const std::string snack = "tofu" + std::to_string(i);
+    std::thread reader([&] {
+      EXPECT_EQ(Read(*provider, "who", Eating(snack)), SnackHeader(snack));
+    });
+    EXPECT_TRUE(provider->SetContext(Eating(snack)).ok());
+    reader.join();
+    EXPECT_EQ(Read(*provider, "who", Eating(snack)), SnackHeader(snack));
+    EXPECT_EQ(server.request_count(), i + 2);
+  }
 }
 
 }  // namespace

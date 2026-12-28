@@ -272,11 +272,17 @@ std::string LoggedWith(
     const std::lock_guard<std::mutex> lock(mutex);
     text += message;
   };
+  // The client library might write to these itself.
+  ::testing::internal::CaptureStdout();
+  ::testing::internal::CaptureStderr();
   const auto store = make(ntohs(address.sin_port));
-  EXPECT_TRUE(store->Attach(target).ok());
+  const bool attached = store->Attach(target).ok();
   store->Close();
   server.join();
   ::close(listener);
+  text += ::testing::internal::GetCapturedStdout();
+  text += ::testing::internal::GetCapturedStderr();
+  EXPECT_TRUE(attached);
   return text;
 }
 

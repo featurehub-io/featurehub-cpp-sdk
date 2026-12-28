@@ -144,9 +144,13 @@ TEST_F(LocalYamlTest, NothingOfAFileIsLogged) {
         "flagValues:\n  always-wonder: 1\n  always-wonder: 2\n",
         "flagValues:\n  chago: \"always-wonder\n",
         "flagValues:\n  chago: !always-wonder 1\n", "always-wonder\n",
-        "flagValues: always-wonder\n"}) {
+        "flagValues: always-wonder\n",
+        "%always-wonder 1\n---\nflagValues: {chago: 1}\n"}) {
     SCOPED_TRACE(text);
     Write(text);
+    // The parser might write to these itself.
+    ::testing::internal::CaptureStdout();
+    ::testing::internal::CaptureStderr();
     std::string log;
     const LogHandler handler = [&log](LogLevel, std::string_view message) {
       log += message;
@@ -158,6 +162,8 @@ TEST_F(LocalYamlTest, NothingOfAFileIsLogged) {
     const auto status = LocalYamlFeatureStore(file_, handler)
                             .Attach({std::make_shared<FeatureRepository>()});
     log += status.message();
+    log += ::testing::internal::GetCapturedStdout();
+    log += ::testing::internal::GetCapturedStderr();
     EXPECT_EQ(log.find("always"), std::string::npos) << log;
   }
 }
