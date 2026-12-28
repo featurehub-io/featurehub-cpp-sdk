@@ -713,6 +713,21 @@ TEST_F(SharedStoreTest, AFirstWriteThatWasGivenUpIsTriedAgain) {
   }
 }
 
+// With no full set, the stored features are loaded though it is given up.
+TEST_F(SharedStoreTest, AFirstWriteOfASingleFeatureDoesNotHoldUpLoading) {
+  server_.Set({"ling:1", "tofu:1"});
+  server_.SetWritesFail(true);
+  server_.SetDown(true);
+  Process process(&server_);
+  process.repository->NotifyFeature(F("ling:2"));
+  server_.SetDown(false);
+  EXPECT_TRUE(
+      Eventually([&] { return process.Held() == Set{"ling:2", "tofu:1"}; }));
+  EXPECT_TRUE(Eventually([&] { return process.GivenUp() >= 1; }));
+  EXPECT_EQ(process.Held(), (Set{"ling:2", "tofu:1"}));
+  EXPECT_EQ(server_.Held(), (Set{"ling:1", "tofu:1"}));
+}
+
 TEST_F(SharedStoreTest, AFirstWriteThatIsTooLargeWaitsForAChange) {
   server_.Set({"ling:1", "gone:1"});
   server_.SetDown(true);

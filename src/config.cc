@@ -318,6 +318,7 @@ absl::StatusOr<Config> ResolveConfig(ProviderOptions options) {
   config.client_evaluated =
       has_key ? absl::StrContains(resolved.api_key, '*')
               : resolved.transport_factory == nullptr || !resolved.send_context;
+  config.server_evaluated_key = has_key && !config.client_evaluated;
 
   TransportTarget& target = config.target;
   target.test_polling =

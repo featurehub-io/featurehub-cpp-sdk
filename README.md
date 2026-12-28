@@ -115,7 +115,9 @@ A **server-evaluated** key is for one user, one provider and one context, never
 more. FeatureHub evaluates the features for that user, so it suits a process that
 acts for one, such as a desktop application. If another user signs in, shut the
 provider down and create a new one: the provider refuses another user's context,
-with `INVALID_CONTEXT`, and goes on serving its own.
+with `INVALID_CONTEXT`, and goes on serving its own. That is still so if you shut it
+down and register it again: it is for the same user, and OpenFeature's global context
+then needs that user's targeting key.
 
 The targeting key says who the user is. The first flag you read decides it, or
 OpenFeature's global context if that has a targeting key when the provider is

@@ -18,6 +18,8 @@ struct Config {
   TransportTarget target;  // without its repository
   bool has_source = false;  // false if features only come from stores
   bool client_evaluated = true;
+  // Its provider is for one user for good, even if it is started again.
+  bool server_evaluated_key = false;
 };
 
 absl::StatusOr<Config> ResolveConfig(ProviderOptions options);

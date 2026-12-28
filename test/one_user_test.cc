@@ -5,7 +5,7 @@
 
 // A provider that sends its context is for one user, and refuses another
 // (featurehub-protocol.yaml one_user_enforced, conformance
-// another-user-refused).
+// another-user-refused and another-user-after-restart).
 namespace featurehub::testing {
 namespace {
 
@@ -69,11 +69,73 @@ TEST(OneUser, AnotherIsRefused) {
                           .Build();
   EXPECT_TRUE(provider->SetContext(eating).ok());
   EXPECT_EQ(Read(*provider, "who", eating), "snack=mango,userkey=sirilak");
+}
 
-  // Started again, it may be for another.
+// Conformance another-user-after-restart.
+TEST(OneUser, IsStillTheOnlyOneAfterARestart) {
+  const auto eating = EvaluationContext::Builder()
+                          .WithTargetingKey("sirilak")
+                          .WithAttribute("snack", "mango")
+                          .Build();
+  const std::vector<EvaluationContext> others = {
+      User("kornaphat"), User(""), Anonymous(),
+      EvaluationContext::Builder().Build()};
+  for (const ConnectMode mode :
+       {ConnectMode::kActivePolling, ConnectMode::kPassivePolling}) {
+    // The user may have been known from the start, or from the first flag read.
+    for (const EvaluationContext& first : {User("sirilak"), Anonymous()}) {
+      TestServer server(Who);
+      const ProviderOptions options =
+          PollingOptions(server, 60s, kServerKey, mode);
+      const auto provider = Make(options);
+      ASSERT_TRUE(provider->Init(first).ok());
+      EXPECT_EQ(Read(*provider, "who", User("sirilak")), "userkey=sirilak");
+
+      for (int restarts = 0; restarts < 2; ++restarts) {
+        ASSERT_TRUE(provider->Shutdown().ok());
+        const int requests = server.request_count();
+        for (const EvaluationContext& other : others) {
+          EXPECT_EQ(ErrorOf(*provider, other), ErrorCode::kInvalidContext);
+          EXPECT_EQ(provider->SetContext(other).code(),
+                    absl::StatusCode::kInvalidArgument);
+          const absl::Status status = provider->Init(other);
+          EXPECT_EQ(status.code(), absl::StatusCode::kInvalidArgument);
+          EXPECT_THAT(std::string(status.message()),
+                      Not(::testing::AnyOf(HasSubstr("sirilak"),
+                                           HasSubstr("kornaphat"))));
+          EXPECT_FALSE(provider->IsReady());
+        }
+        EXPECT_EQ(ErrorOf(*provider, User("sirilak")),
+                  ErrorCode::kProviderNotReady);
+        EXPECT_EQ(server.request_count(), requests);
+
+        ASSERT_TRUE(provider->Init(User("sirilak")).ok());
+        EXPECT_EQ(server.request_count(), requests + 1);
+        for (const EvaluationContext& other : others) {
+          ExpectRefused(*provider, server, other);
+        }
+        EXPECT_EQ(Read(*provider, "who", User("sirilak")), "userkey=sirilak");
+        EXPECT_EQ(server.request_count(), requests + 1);
+        EXPECT_TRUE(provider->SetContext(eating).ok());
+        EXPECT_EQ(Read(*provider, "who", eating),
+                  "snack=mango,userkey=sirilak");
+      }
+
+      const auto another = Make(options);
+      ASSERT_TRUE(another->Init(User("kornaphat")).ok());
+      EXPECT_EQ(Read(*another, "who", User("kornaphat")), "userkey=kornaphat");
+    }
+  }
+}
+
+TEST(OneUser, IsNobodyAfterARestartIfNoneWasEverGiven) {
+  TestServer server(Who);
+  const auto provider = Make(PollingOptions(server, 60s, kServerKey));
+  ASSERT_TRUE(provider->Init(Anonymous()).ok());
   ASSERT_TRUE(provider->Shutdown().ok());
-  ASSERT_TRUE(provider->Init(User("kornaphat")).ok());
-  EXPECT_EQ(Read(*provider, "who", User("kornaphat")), "userkey=kornaphat");
+  ASSERT_TRUE(provider->Init(Anonymous()).ok());
+  EXPECT_EQ(Read(*provider, "who", User("sirilak")), "userkey=sirilak");
+  ExpectRefused(*provider, server, User("kornaphat"));
 }
 
 // Often only a global context is known then.
@@ -134,16 +196,25 @@ TEST(OneUser, IsAlsoACustomTransportsThatIsSentTheContext) {
   ASSERT_TRUE(provider->Init(User("sirilak")).ok());
   EXPECT_EQ(ErrorOf(*provider, User("kornaphat")), ErrorCode::kInvalidContext);
   EXPECT_EQ(Read(*provider, "who", User("sirilak")), "userkey=sirilak");
+
+  // There is no server-evaluated key, so started again it may be another's.
+  ASSERT_TRUE(provider->Shutdown().ok());
+  ASSERT_TRUE(provider->Init(User("kornaphat")).ok());
+  EXPECT_EQ(Read(*provider, "who", User("kornaphat")), "userkey=kornaphat");
 }
 
 TEST(OneUser, DoesNotApplyToAClientEvaluatedKey) {
   TestServer server(Who);
   const auto provider = Make(PollingOptions(server, 60s, kClientKey));
-  ASSERT_TRUE(provider->Init(User("sirilak")).ok());
-  for (const char* const user : {"sirilak", "kornaphat", ""}) {
-    const auto details = *provider->GetStringEvaluation("who", "d", User(user));
-    EXPECT_FALSE(details->GetErrorCode()) << user;
-    EXPECT_TRUE(provider->SetContext(User(user)).ok());
+  for (const char* const first : {"sirilak", "kornaphat", ""}) {
+    ASSERT_TRUE(provider->Init(User(first)).ok());
+    for (const char* const user : {"sirilak", "kornaphat", ""}) {
+      const auto details =
+          *provider->GetStringEvaluation("who", "d", User(user));
+      EXPECT_FALSE(details->GetErrorCode()) << user;
+      EXPECT_TRUE(provider->SetContext(User(user)).ok());
+    }
+    ASSERT_TRUE(provider->Shutdown().ok());
   }
 }
 

@@ -137,6 +137,31 @@ TEST_F(LocalYamlTest, ErrorsDoNotQuoteTheFile) {
   }
 }
 
+// Whether or not the parser accepts it, and with no line number if it has none.
+TEST_F(LocalYamlTest, NothingOfAFileIsLogged) {
+  for (const char* const text :
+       {"flagValues:\n  chago: *always-wonder\n",
+        "flagValues:\n  always-wonder: 1\n  always-wonder: 2\n",
+        "flagValues:\n  chago: \"always-wonder\n",
+        "flagValues:\n  chago: !always-wonder 1\n", "always-wonder\n",
+        "flagValues: always-wonder\n"}) {
+    SCOPED_TRACE(text);
+    Write(text);
+    std::string log;
+    const LogHandler handler = [&log](LogLevel, std::string_view message) {
+      log += message;
+    };
+    LocalYamlValueInterceptor::Options options;
+    options.filename = file_;
+    options.log = handler;
+    const LocalYamlValueInterceptor interceptor(options);
+    const auto status = LocalYamlFeatureStore(file_, handler)
+                            .Attach({std::make_shared<FeatureRepository>()});
+    log += status.message();
+    EXPECT_EQ(log.find("always"), std::string::npos) << log;
+  }
+}
+
 TEST_F(LocalYamlTest, StoreIds) {
   Write("flagValues: {my-feature: 1, alpha: 1, kwong-pastry: 1}");
   const auto repository = std::make_shared<FeatureRepository>();

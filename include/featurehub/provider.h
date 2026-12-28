@@ -33,7 +33,8 @@ struct ProviderOptions {
   // here for its own context: a server that handles many users needs one. A
   // server-evaluated key is for one user, one provider and one context, never
   // more: another user's context, going by the targeting key, is refused with
-  // INVALID_CONTEXT. One without a targeting key is an anonymous user's.
+  // INVALID_CONTEXT, even once the provider has been shut down and registered
+  // again. One without a targeting key is an anonymous user's.
   std::string api_key;
 
   // Streaming, unless there is a poll interval (FEATUREHUB_CONNECT_TYPE).

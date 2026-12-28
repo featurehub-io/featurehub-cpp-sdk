@@ -253,8 +253,7 @@ class FeatureHubProvider::Core : public std::enable_shared_from_this<Core> {
     // Guarded by the Core's mutex.
     Phase phase = Phase::kInitialising;
     bool reported_stale = false;
-    // The one user of a source that is sent the context: the user key, empty
-    // for an anonymous one. Not known until a context says.
+    // See UserIn.
     std::optional<std::string> user;
   };
 
@@ -263,9 +262,10 @@ class FeatureHubProvider::Core : public std::enable_shared_from_this<Core> {
     return session_;
   }
 
-  // Makes the session, and starts it. Null if there already is one.
-  std::shared_ptr<Session> StartSession(const Attributes& context,
-                                        Clock::time_point deadline);
+  // Makes the session, and starts it. Null if there already is one, and an
+  // error if the provider is another user's.
+  absl::StatusOr<std::shared_ptr<Session>> StartSession(
+      const Attributes& context, Clock::time_point deadline);
   void Listen(const std::shared_ptr<Session>& session);
   // `arrived` is whether Init's wait ended with features.
   absl::Status FinishInit(const std::shared_ptr<Session>& session,
@@ -302,12 +302,27 @@ class FeatureHubProvider::Core : public std::enable_shared_from_this<Core> {
     const auto it = wire.find("userkey");
     return it == wire.end() ? "" : absl::StrJoin(it->second, ",");
   }
+  // The one user of a source that is sent the context: the user key, empty for
+  // an anonymous one. Not known until a context says. A server-evaluated key's
+  // is the provider's for good: closing it does not change whose it is. Called
+  // with the lock held.
+  std::optional<std::string>& UserIn(Session& session) {
+    return config_.server_evaluated_key ? user_ : session.user;
+  }
   // Whether a context is the session's user's. The first one says who that is.
-  bool IsTheUser(Session& session, const Attributes& context) const {
+  bool IsTheUser(Session& session, const Attributes& context) {
+    std::string user = UserOf(context);
+    const std::lock_guard<std::mutex> lock(mutex_);
+    std::optional<std::string>& known = UserIn(session);
+    if (known) return *known == user;
+    known = std::move(user);
+    return true;
+  }
+  // Whether a context is refused though the provider is not running.
+  bool IsAnothersWhileClosed(const Attributes& context) const {
     const std::string user = UserOf(context);
     const std::lock_guard<std::mutex> lock(mutex_);
-    if (!session.user) session.user = user;
-    return *session.user == user;
+    return user_ && *user_ != user;
   }
   bool IsClosed(const Session& session) const {
     const std::lock_guard<std::mutex> lock(mutex_);
@@ -385,6 +400,7 @@ class FeatureHubProvider::Core : public std::enable_shared_from_this<Core> {
 
   mutable std::mutex mutex_;
   std::shared_ptr<Session> session_;
+  std::optional<std::string> user_;  // see UserIn
   int next_listener_ = 1;
   internal::Listeners<EventListener> event_listeners_;
   internal::Listeners<FeatureRepository::ConnectionEventListener>
@@ -392,24 +408,27 @@ class FeatureHubProvider::Core : public std::enable_shared_from_this<Core> {
   internal::Dispatcher dispatcher_;
 };
 
-std::shared_ptr<FeatureHubProvider::Core::Session>
+absl::StatusOr<std::shared_ptr<FeatureHubProvider::Core::Session>>
 FeatureHubProvider::Core::StartSession(const Attributes& context,
                                        Clock::time_point deadline) {
   auto session = std::make_shared<Session>();
   session->repository = std::make_shared<FeatureRepository>();
   FeatureRepository& repository = *session->repository;
   repository.impl().SetLog(config_.options.log);
-  if (!config_.client_evaluated) {
-    repository.impl().ChangeContext(context);
-    // With no user key it is nobody's yet: often only a global context is
-    // known now, and the first resolution says who the user is.
-    if (std::string user = UserOf(context); !user.empty()) {
-      session->user = std::move(user);
-    }
-  }
+  if (!config_.client_evaluated) repository.impl().ChangeContext(context);
   {
+    std::string user = UserOf(context);
     const std::lock_guard<std::mutex> lock(mutex_);
     if (session_ != nullptr) return nullptr;
+    if (!config_.client_evaluated) {
+      std::optional<std::string>& known = UserIn(*session);
+      if (known && *known != user) {
+        return absl::InvalidArgumentError(kAnotherUser);
+      }
+      // With no user key it is nobody's yet: often only a global context is
+      // known now, and the first resolution says who the user is.
+      if (!user.empty()) known = std::move(user);
+    }
     session_ = session;
   }
   Listen(session);
@@ -537,7 +556,12 @@ absl::Status FeatureHubProvider::Core::Init(
   }
   // A provider registered for a second domain is already running.
   std::shared_ptr<Session> current = session();
-  if (current == nullptr) current = StartSession(context, deadline);
+  if (current == nullptr) {
+    absl::StatusOr<std::shared_ptr<Session>> started =
+        StartSession(context, deadline);
+    if (!started.ok()) return started.status();
+    current = *std::move(started);
+  }
   if (current == nullptr) current = session();
   if (current == nullptr) return absl::CancelledError("shut down");
   if (!config_.client_evaluated && !UserOf(context).empty() &&
@@ -698,11 +722,14 @@ absl::Status FeatureHubProvider::Core::SetContext(
     const openfeature::EvaluationContext& ctx) {
   if (config_.client_evaluated) return absl::OkStatus();
   const std::shared_ptr<Session> session = this->session();
-  if (session == nullptr) {
-    return absl::FailedPreconditionError("the provider is not registered");
-  }
   const absl::StatusOr<Attributes> context =
       internal::MapEvaluationContext(ctx);
+  if (session == nullptr) {
+    if (context.ok() && IsAnothersWhileClosed(*context)) {
+      return absl::InvalidArgumentError(kAnotherUser);
+    }
+    return absl::FailedPreconditionError("the provider is not registered");
+  }
   if (!context.ok()) return context.status();
   if (!IsTheUser(*session, *context)) {
     return absl::InvalidArgumentError(kAnotherUser);
@@ -733,7 +760,15 @@ std::unique_ptr<ResolutionDetails<T>> FeatureHubProvider::Core::Resolve(
   };
   try {
     const std::shared_ptr<Session> session = this->session();
-    if (session == nullptr) return not_ready("the provider is not registered");
+    if (session == nullptr) {
+      const absl::StatusOr<Attributes> context =
+          internal::MapEvaluationContext(ctx);
+      if (context.ok() && IsAnothersWhileClosed(*context)) {
+        return ErrorDetails(std::move(default_value),
+                            ErrorCode::kInvalidContext, kAnotherUser);
+      }
+      return not_ready("the provider is not registered");
+    }
     FeatureRepository& repository = *session->repository;
     const Readiness readiness = repository.readiness();
     if (readiness == Readiness::kFailed) {
