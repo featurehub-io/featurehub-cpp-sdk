@@ -233,6 +233,59 @@ TEST(OneUser, IsTheSameWhenInitialisedWhileRunning) {
   }
 }
 
+// The user's own plan can differ then: the next flag read asks for it.
+TEST(OneUser, CanHaveAnotherPlanWhenInitialisedWhileRunning) {
+  const auto with_plan = [](const char* user, const char* plan) {
+    return EvaluationContext::Builder()
+        .WithTargetingKey(user)
+        .WithAttribute("plan", plan)
+        .Build();
+  };
+  for (const char* const user : {"sirilak", ""}) {
+    TestServer server(Who);
+    const auto provider = Make(
+        PollingOptions(server, 50ms, kServerKey, ConnectMode::kPassivePolling));
+    ASSERT_TRUE(provider->Init(with_plan(user, "free")).ok());
+    EXPECT_THAT(Read(*provider, "who", with_plan(user, "free")),
+                HasSubstr("plan=free"));
+    std::this_thread::sleep_for(100ms);
+    const int requests = server.request_count();
+    EXPECT_TRUE(provider->Init(with_plan(user, "paid")).ok());
+    std::this_thread::sleep_for(100ms);
+    EXPECT_EQ(server.request_count(), requests);
+    EXPECT_THAT(Read(*provider, "who", with_plan(user, "paid")),
+                HasSubstr("plan=paid"));
+    EXPECT_GT(server.request_count(), requests);
+  }
+}
+
+// It is still running once updates have stopped for good.
+TEST(OneUser, IsTheSameWhenInitialisedAfterUpdatesStop) {
+  for (const int status : {236, 403}) {
+    TestServer server([status](const Request& request, int n,
+                               TestServer::Reply& r) {
+      if (n == 1) return Who(request, n, r);
+      r.Send(status, Body(json::array({Feature(
+                         "1", "who", 1, "STRING", "userkey=sirilak")})));
+    });
+    const auto provider = Make(PollingOptions(server, 50ms, kServerKey));
+    ASSERT_TRUE(provider->Init(User("sirilak")).ok());
+    ASSERT_TRUE(Eventually([&] {
+      return provider->connection_failed() || provider->environment_stale();
+    }));
+    const int requests = server.request_count();
+    EXPECT_TRUE(provider->Init(User("")).ok());
+    EXPECT_TRUE(provider->Init(User("sirilak")).ok());
+    EXPECT_EQ(provider->Init(User("kornaphat")).code(),
+              absl::StatusCode::kInvalidArgument);
+    std::this_thread::sleep_for(100ms);
+    EXPECT_EQ(server.request_count(), requests);
+    EXPECT_EQ(Read(*provider, "who", User("sirilak")), "userkey=sirilak");
+    EXPECT_EQ(ErrorOf(*provider, User("kornaphat")),
+              ErrorCode::kInvalidContext);
+  }
+}
+
 // Conformance user-known-before-initialisation: only a provider that has been
 // initialised can know its user, so what is given before says nothing.
 TEST(OneUser, IsNotKnownBeforeTheFirstInit) {

@@ -191,7 +191,9 @@ The SDK's own log messages never have the API key, but libcurl's can. If you tur
 on its `CURLOPT_VERBOSE` here, or set a `CURLOPT_DEBUGFUNCTION`, it writes out each
 request's full URL, which has the API key, and its headers, which can have the
 user's attributes and a proxy's password. A debug function is also given the
-features received. Keep that output out of your logs.
+features received. The SDK does not change what a handle you have configured
+writes, or who can read it: that is your application's responsibility, so keep it
+out of your logs.
 
 ## Contexts
 
@@ -359,6 +361,11 @@ connection altogether: a `Transport` gives the features it receives to the
 `generation` of the context they were fetched for. Features or failures that
 arrive after the context has changed are then ignored. Otherwise they would be
 taken for the new context's.
+
+A `Transport` is given the Edge URL and API key. What it logs is your
+application's responsibility, and so is the text of its failures and exceptions,
+which the SDK logs and can give to event listeners: keep the key, and URLs that
+have it, out of them. The same goes for a `FeatureStore` and `redis.connect`.
 
 ## Updating features
 

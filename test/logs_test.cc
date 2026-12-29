@@ -95,6 +95,7 @@ TEST_F(LogsTest, Requests) {
         "http://ling:pastry-password@127.0.0.1:pastry-password/?token=1",
         "http://ling:pastry-password@[token/?token=1",
         "http://ling:pastry password@no such host/?token=1",
+        "http://", "http://%zz/?token=1",
         "http://ling:x@pastry-password@token.invalid/?token=1"}) {
     for (const ConnectMode mode :
          {ConnectMode::kStreaming, ConnectMode::kPassivePolling}) {
@@ -102,6 +103,12 @@ TEST_F(LogsTest, Requests) {
     }
     Update(url);
   }
+  // Refused before any request, by a message that has "http://" in it.
+  ProviderOptions options;
+  options.edge_url = "ling:pastry-password@isaan/?token=1";
+  options.api_key = "default/isaan/ling-secret";
+  EXPECT_EQ(FeatureHubProvider::Create(options).status().message(),
+            "the Edge URL must start with http:// or https://");
   ExpectNoSecrets();
 }
 
