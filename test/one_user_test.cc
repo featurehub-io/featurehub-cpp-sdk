@@ -244,18 +244,44 @@ TEST(OneUser, CanHaveAnotherPlanWhenInitialisedWhileRunning) {
   for (const char* const user : {"sirilak", ""}) {
     TestServer server(Who);
     const auto provider = Make(
-        PollingOptions(server, 50ms, kServerKey, ConnectMode::kPassivePolling));
+        PollingOptions(server, 400ms, kServerKey, ConnectMode::kPassivePolling));
     ASSERT_TRUE(provider->Init(with_plan(user, "free")).ok());
     EXPECT_THAT(Read(*provider, "who", with_plan(user, "free")),
                 HasSubstr("plan=free"));
-    std::this_thread::sleep_for(100ms);
-    const int requests = server.request_count();
+    std::this_thread::sleep_for(500ms);
     EXPECT_TRUE(provider->Init(with_plan(user, "paid")).ok());
     std::this_thread::sleep_for(100ms);
-    EXPECT_EQ(server.request_count(), requests);
+    EXPECT_EQ(server.request_count(), 1);
     EXPECT_THAT(Read(*provider, "who", with_plan(user, "paid")),
                 HasSubstr("plan=paid"));
-    EXPECT_GT(server.request_count(), requests);
+    EXPECT_EQ(server.request_count(), 2);  // not a poll as well
+  }
+}
+
+// So is one whose features came after its initialisation had timed out, and one
+// with a client-evaluated key.
+TEST(OneUser, IsTheSameWhenInitialisedAfterLateFeatures) {
+  for (const char* const key : {kServerKey, kClientKey}) {
+    for (const ConnectMode mode :
+         {ConnectMode::kActivePolling, ConnectMode::kPassivePolling}) {
+      TestServer server([](const Request& request, int n, TestServer::Reply& r) {
+        std::this_thread::sleep_for(200ms);
+        Who(request, n, r);
+      });
+      ProviderOptions options = PollingOptions(
+          server, mode == ConnectMode::kPassivePolling ? 50ms : 60'000ms, key,
+          mode);
+      options.wait_for_ready = 50ms;
+      const auto provider = Make(options);
+      ASSERT_FALSE(provider->Init(User("sirilak")).ok());
+      ASSERT_TRUE(Eventually([&] { return provider->IsReady(); }));
+      std::this_thread::sleep_for(100ms);
+      EXPECT_TRUE(provider->Init(User("")).ok());
+      EXPECT_TRUE(provider->Init(User("sirilak")).ok());
+      EXPECT_EQ(provider->Init(User("kornaphat")).ok(), key == kClientKey);
+      std::this_thread::sleep_for(100ms);
+      EXPECT_EQ(server.request_count(), 1);
+    }
   }
 }
 

@@ -95,7 +95,7 @@ TEST_F(LogsTest, Requests) {
         "http://ling:pastry-password@127.0.0.1:pastry-password/?token=1",
         "http://ling:pastry-password@[token/?token=1",
         "http://ling:pastry password@no such host/?token=1",
-        "http://", "http://%zz/?token=1",
+        "http://", "http://%zz/?token=1", "http://ling:pastry-password/?token=1",
         "http://ling:x@pastry-password@token.invalid/?token=1"}) {
     for (const ConnectMode mode :
          {ConnectMode::kStreaming, ConnectMode::kPassivePolling}) {
@@ -104,11 +104,20 @@ TEST_F(LogsTest, Requests) {
     Update(url);
   }
   // Refused before any request, by a message that has "http://" in it.
-  ProviderOptions options;
-  options.edge_url = "ling:pastry-password@isaan/?token=1";
-  options.api_key = "default/isaan/ling-secret";
-  EXPECT_EQ(FeatureHubProvider::Create(options).status().message(),
-            "the Edge URL must start with http:// or https://");
+  for (const char* const url :
+       {"isaan.example.com", "ling:pastry-password@isaan/?token=1"}) {
+    const char* const refused =
+        "the Edge URL must start with http:// or https://";
+    ProviderOptions options;
+    options.edge_url = url;
+    options.api_key = "default/isaan/ling-secret";
+    options.log = [this](LogLevel, std::string_view message) { Add(message); };
+    EXPECT_EQ(FeatureHubProvider::Create(options).status().message(), refused);
+    FeatureUpdaterOptions updater;
+    updater.edge_url = url;
+    updater.api_key = options.api_key;
+    EXPECT_EQ(FeatureUpdater::Create(updater).status().message(), refused);
+  }
   ExpectNoSecrets();
 }
 
