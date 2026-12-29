@@ -67,6 +67,8 @@ struct ProviderOptions {
   std::string proxy;
   // Called with the CURL* easy handle of each request before it is made, to
   // set options the SDK does not have (a client certificate, say).
+  // With CURLOPT_VERBOSE or CURLOPT_DEBUGFUNCTION, libcurl writes out the whole
+  // request, with the API key.
   std::function<void(void* curl_easy_handle)> configure_curl;
 
   // Asked in order; the first that matches supplies the value.

@@ -573,12 +573,14 @@ absl::Status FeatureHubProvider::Core::Init(
   // earlier Init has failed is asked first: one that fails during this one is
   // not asked for again.
   std::shared_ptr<Session> current;
+  bool ready = false;
   bool timed_out = false;
   bool failed = false;
   {
     const std::lock_guard<std::mutex> lock(mutex_);
     current = session_;
     if (current != nullptr) {
+      ready = current->phase == Session::Phase::kReady;
       timed_out = current->phase == Session::Phase::kTimedOut;
       failed = timed_out || current->phase == Session::Phase::kFatal;
     }
@@ -600,6 +602,8 @@ absl::Status FeatureHubProvider::Core::Init(
       return FinishInit(current, AskForContext(*current, context, deadline));
     }
   }
+  // It goes on as it was, and asks for nothing.
+  if (ready) return absl::OkStatus();
   const Waiting waiting(*current);
   // One that failed before this began to wait is asked for again.
   if (config_.target.mode == ConnectMode::kPassivePolling) {

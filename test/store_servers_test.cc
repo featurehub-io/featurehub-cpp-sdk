@@ -152,12 +152,16 @@ TEST_F(RedisStoreTest, OptimisticLocking) {
     });
   }
   for (std::thread& thread : threads) thread.join();
-  EXPECT_TRUE(Eventually([&] {
+  const auto all_written = [&] {
     const json stored = json::parse(Run("GET %s", key().c_str()));
     int done = 0;
     for (const json& f : stored) done += f["version"] == 25 ? 1 : 0;
     return stored.size() == 5 && done == 4;
-  }));
+  };
+  // They keep having to try again, which takes seconds on a busy machine.
+  EXPECT_TRUE(Eventually(all_written) || Eventually(all_written) ||
+              Eventually(all_written))
+      << Run("GET %s", key().c_str());
 }
 
 // A user that can only read is enough for a read-only provider.

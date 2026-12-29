@@ -187,6 +187,12 @@ options.configure_curl = [](void* curl) {
 };
 ```
 
+The SDK's own log messages never have the API key, but libcurl's can. If you turn
+on its `CURLOPT_VERBOSE` here, or set a `CURLOPT_DEBUGFUNCTION`, it writes out each
+request's full URL, which has the API key, and its headers, which can have the
+user's attributes and a proxy's password. A debug function is also given the
+features received. Keep that output out of your logs.
+
 ## Contexts
 
 The targeting key becomes FeatureHub's `userkey`. Attribute names are

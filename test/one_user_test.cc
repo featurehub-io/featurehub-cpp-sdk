@@ -203,6 +203,51 @@ TEST(OneUser, IsTheFirstResolutionsIfInitialisedWithNone) {
   ExpectRefused(*provider, server, User("kornaphat"));
 }
 
+// Conformance already-running: registered for a second domain.
+TEST(OneUser, IsTheSameWhenInitialisedWhileRunning) {
+  // Nor is a passive poll made, though the interval has passed.
+  for (const auto& [mode, interval] :
+       {std::pair{ConnectMode::kActivePolling, 60'000ms},
+        std::pair{ConnectMode::kPassivePolling, 50ms}}) {
+    TestServer server(Who);
+    const auto provider =
+        Make(PollingOptions(server, interval, kServerKey, mode));
+    ASSERT_TRUE(provider->Init(User("")).ok());
+    std::this_thread::sleep_for(100ms);
+    // Nobody is known yet, and this does not say who it is.
+    EXPECT_TRUE(provider->Init(User("")).ok());
+    std::this_thread::sleep_for(100ms);
+    EXPECT_EQ(server.request_count(), 1);
+    EXPECT_EQ(Read(*provider, "who", User("sirilak")), "userkey=sirilak");
+    std::this_thread::sleep_for(100ms);
+
+    const int requests = server.request_count();
+    EXPECT_TRUE(provider->Init(User("")).ok());
+    EXPECT_EQ(provider->Init(User("kornaphat")).code(),
+              absl::StatusCode::kInvalidArgument);
+    std::this_thread::sleep_for(100ms);
+    EXPECT_EQ(server.request_count(), requests);
+    EXPECT_EQ(Read(*provider, "who", User("sirilak")), "userkey=sirilak");
+    EXPECT_EQ(ErrorOf(*provider, User("kornaphat")),
+              ErrorCode::kInvalidContext);
+  }
+}
+
+// Conformance user-known-before-initialisation: only a provider that has been
+// initialised can know its user, so what is given before says nothing.
+TEST(OneUser, IsNotKnownBeforeTheFirstInit) {
+  TestServer server(Who);
+  const auto provider = Make(PollingOptions(server, 60s, kServerKey));
+  EXPECT_EQ(provider->SetContext(User("kornaphat")).code(),
+            absl::StatusCode::kFailedPrecondition);
+  EXPECT_EQ(ErrorOf(*provider, User("kornaphat")),
+            ErrorCode::kProviderNotReady);
+  EXPECT_EQ(server.request_count(), 0);
+  ASSERT_TRUE(provider->Init(User("sirilak")).ok());
+  EXPECT_EQ(Read(*provider, "who", User("sirilak")), "userkey=sirilak");
+  EXPECT_EQ(ErrorOf(*provider, User("kornaphat")), ErrorCode::kInvalidContext);
+}
+
 TEST(OneUser, IsTheFirstResolutionsThoughNotReady) {
   std::atomic<bool> down{true};
   TestServer server([&down](const Request& request, int n, TestServer::Reply& r) {
