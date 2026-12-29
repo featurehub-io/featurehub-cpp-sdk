@@ -96,7 +96,8 @@ TEST_F(LogsTest, Requests) {
         "http://ling:pastry-password@[token/?token=1",
         "http://ling:pastry password@no such host/?token=1",
         "http://", "http://%zz/?token=1", "http://ling:pastry-password/?token=1",
-        "http://ling:x@pastry-password@token.invalid/?token=1"}) {
+        "http://ling:x@pastry-password@token.invalid/?token=1",
+        "http://ling:1/pastry-password@token.invalid"}) {
     for (const ConnectMode mode :
          {ConnectMode::kStreaming, ConnectMode::kPassivePolling}) {
       Run(url, mode, "default/isaan/ling-secret*orm", 200ms);
@@ -105,7 +106,10 @@ TEST_F(LogsTest, Requests) {
   }
   // Refused before any request, by a message that has "http://" in it.
   for (const char* const url :
-       {"isaan.example.com", "ling:pastry-password@isaan/?token=1"}) {
+       {"isaan.example.com", "ling:pastry-password@isaan/?token=1",
+        "ling:pastry-password/kwong", "ling:pastry-password",
+        "http:/ling:pastry-password@isaan.example.com",
+        "http:ling:pastry-password@isaan.example.com"}) {
     const char* const refused =
         "the Edge URL must start with http:// or https://";
     ProviderOptions options;
