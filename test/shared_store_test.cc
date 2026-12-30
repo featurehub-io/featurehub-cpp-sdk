@@ -613,6 +613,17 @@ TEST_F(SharedStoreTest, ASetRemovesWhatAnotherProcessStored) {
   EXPECT_EQ(process.Held(), (Set{"ling:1", "tofu:1"}));
 }
 
+// Even if the stored copy is newer than the one this process read.
+TEST_F(SharedStoreTest, ASetRemovesANewerCopyOfWhatThisProcessRead) {
+  server_.Set({"ling:1", "orm:1"});
+  Process process(&server_, false, 60s);
+  server_.Set({"ling:1", "orm:5", "tofu:1"});
+  process.repository->NotifyFeatures(Fs({"ling:2"}));
+  const Set expected{"ling:2", "tofu:1"};
+  EXPECT_TRUE(Eventually([&] { return server_.Held() == expected; }));
+  EXPECT_EQ(server_.Held(), expected);
+}
+
 // Conformance redis-older-set-keeps-newer.
 TEST_F(SharedStoreTest, AnOlderSetKeepsWhatIsNewer) {
   for (const bool renamed : {false, true}) {

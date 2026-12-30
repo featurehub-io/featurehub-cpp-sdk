@@ -251,6 +251,10 @@ If the first features arrive after `wait_for_ready`, `kReady` follows the
 `client->GetProviderStatus()` cannot follow that, and stays `kError`; use
 `provider->IsReady()` for a health check.
 
+If the provider is shut down and registered again, `kReady` is given again once
+its features arrive. Read your flags again then: any of them may have changed,
+without a `kConfigurationChanged`.
+
 Listeners run on the provider's threads, so should not block.
 
 ## Overriding values

@@ -767,18 +767,28 @@ TEST(Provider, AReplacedConnectionsWaitingEventsAreDropped) {
   for (const std::string late : {"stale", "rejected"}) {
     SCOPED_TRACE(late);
     FakeSource source;
-    source.on_start = [&features](FakeSource& s) {
-      s.repository->NotifyFeatures(features(1));
+    int version = 1;
+    source.on_start = [&](FakeSource& s) {
+      s.repository->NotifyFeatures(features(version));
     };
     const auto provider = Make(FakeOptions(source));
     EventLog log(*provider);
+    // The change is not lost: READY is given again, once it can be read.
+    std::vector<double> when_ready;
+    provider->AddEventListener([&](const ProviderEvent& event) {
+      if (event.type != ProviderEventType::kReady) return;
+      when_ready.push_back(
+          (*provider->GetDoubleEvaluation("kwong", 0, User("ling")))
+              ->GetValue());
+    });
     std::vector<ConnectionEvent> connection_events;
     provider->AddConnectionEventListener(
         [&](ConnectionEvent event) { connection_events.push_back(event); });
     bool replaced = false;
     provider->AddEventListener([&](const ProviderEvent&) {
       if (std::exchange(replaced, true)) return;
-      source.repository->NotifyFeatures(features(2));
+      version = 2;
+      source.repository->NotifyFeatures(features(version));
       if (late == "stale") {
         source.repository->MarkEnvironmentStale();
       } else {
@@ -789,6 +799,7 @@ TEST(Provider, AReplacedConnectionsWaitingEventsAreDropped) {
     });
     EXPECT_TRUE(provider->Init(User("ling")).ok());
     EXPECT_EQ(log.events(), (std::vector<std::string>{"READY", "READY"}));
+    EXPECT_THAT(when_ready, ElementsAre(1, 2));
     EXPECT_TRUE(connection_events.empty());
     EXPECT_FALSE(provider->environment_stale());
     EXPECT_FALSE(provider->connection_failed());

@@ -100,7 +100,8 @@ TEST_F(LogsTest, Requests) {
         "http://ling:1/pastry-password@token.invalid",
         "http://ling:1/pastry-password?kwong@token.invalid",
         "http://ling:1/pastry-password#kwong@token.invalid",
-        "http://ling:1/pastry-password%40token.invalid"}) {
+        "http://ling:1/pastry-password%40token.invalid",
+        "http://pastry-password%40token.invalid/"}) {
     for (const ConnectMode mode :
          {ConnectMode::kStreaming, ConnectMode::kPassivePolling}) {
       Run(url, mode, "default/isaan/ling-secret*orm", 200ms);
