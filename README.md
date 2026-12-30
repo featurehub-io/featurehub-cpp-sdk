@@ -366,6 +366,16 @@ connection altogether: a `Transport` gives the features it receives to the
 arrive after the context has changed are then ignored. Otherwise they would be
 taken for the new context's.
 
+If you listen to the repository's readiness, `Readiness::kStale` means there are
+features to use, though they may be out of date. Code that waits for the first
+features should go on for `kStale` as well as for `kReady`, as it may only be told
+`kStale`. (The provider's own events always give `kReady` before
+`kStale`.)
+
+The factory is called each time the provider starts, with a new repository. If it
+uses the same connection each time, that has to give its features to the newest
+one.
+
 A `Transport` is given the Edge URL and API key. What it logs is your
 application's responsibility, and so is the text of its failures and exceptions,
 which the SDK logs and can give to event listeners: keep the key, and URLs that

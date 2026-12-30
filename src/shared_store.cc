@@ -312,6 +312,15 @@ class SharedStore::Worker {
     Features features = *stored.features;
     EraseIf(&features, [this](const json& f) { return IsUnremoved(f); });
     features = Merge(unwritten_, std::move(features));
+    // One with another key stays as it is stored: the repository, which has
+    // the whole set to go by, does not take it.
+    for (json& feature : features) {
+      const auto it = sent_.find(IdOf(feature));
+      if (it != sent_.end() && VersionOf(it->second) == VersionOf(feature) &&
+          Text(it->second, "key") == Text(feature, "key")) {
+        feature = it->second;
+      }
+    }
     if (!repository_->impl().NotifyStored(features, handled_)) return;
     last_sha_ = stored.sha;
     known_ = AsSent(std::move(features));

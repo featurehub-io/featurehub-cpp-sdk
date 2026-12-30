@@ -957,6 +957,92 @@ TEST(Provider, StartsAfreshAfterItsConnectionStopped) {
   }
 }
 
+// An application's factory can hand out one connection of its own each time,
+// and a new plan's features can have lower versions than the last one's.
+TEST(Provider, StartsAfreshWithTheSameConnectionObject) {
+  struct Connection {
+    std::shared_ptr<FeatureRepository> repository;
+    int starts = 0;
+    int closes = 0;
+    bool reject = false;
+    void Send() {
+      const SourceContext context = repository->CurrentContext();
+      const bool paid = context.header == "plan=paid,userkey=ling";
+      repository->NotifyFeatures(
+          json::array({Feature("1", "pastry", paid ? 1 : 5, "STRING",
+                               paid ? "tofu" : "char-siu")}),
+          FeatureSource::kFeatureHub, context.generation);
+    }
+  };
+  struct Handle : Transport {
+    explicit Handle(std::shared_ptr<Connection> c) : connection(std::move(c)) {}
+    void Start() override {
+      ++connection->starts;
+      if (connection->reject) {
+        connection->repository->NotifyFailure("rejected");
+      } else {
+        connection->Send();
+      }
+    }
+    void Close() override { ++connection->closes; }
+    std::shared_ptr<Connection> connection;
+  };
+  const auto with_plan = [](const char* plan) {
+    return EvaluationContext::Builder()
+        .WithTargetingKey("ling")
+        .WithAttribute("plan", plan)
+        .Build();
+  };
+  for (const bool stopped : {true, false}) {
+    for (const bool changed_while_running : {true, false}) {
+      SCOPED_TRACE(stopped);
+      SCOPED_TRACE(changed_while_running);
+      const auto connection = std::make_shared<Connection>();
+      ProviderOptions options;
+      options.send_context = true;
+      options.wait_for_ready = 300ms;
+      options.log = [](LogLevel, std::string_view) {};
+      options.transport_factory = [connection](const TransportTarget& target) {
+        connection->repository = target.repository;
+        return std::make_unique<Handle>(connection);
+      };
+      const auto provider = Make(options);
+      EventLog log(*provider);
+      ASSERT_TRUE(provider->Init(with_plan("free")).ok());
+      EXPECT_EQ(Read(*provider, "pastry", with_plan("free")), "char-siu");
+      std::vector<std::string> events = {"READY"};
+      if (stopped) {
+        connection->repository->NotifyFailure("stopped");
+        events.push_back("STALE");
+      }
+      if (changed_while_running) {
+        (void)provider->SetContext(with_plan("paid"));
+      }
+      ASSERT_TRUE(provider->Shutdown().ok());
+
+      ASSERT_TRUE(provider->Init(with_plan("paid")).ok());
+      EXPECT_EQ(connection->starts, 2);
+      EXPECT_EQ(connection->closes, 1);
+      EXPECT_FALSE(provider->connection_failed());
+      EXPECT_EQ(Read(*provider, "pastry", with_plan("paid")), "tofu");
+      connection->repository->NotifyFeature(
+          Feature("1", "pastry", 2, "STRING", "juad"));
+      EXPECT_EQ(Read(*provider, "pastry", with_plan("paid")), "juad");
+      events.insert(events.end(), {"READY", "CHANGED pastry"});
+      EXPECT_EQ(log.AtLeast(events.size()), events);
+
+      // Stopped before it has any features: it is not STALE (again).
+      connection->repository->NotifyFailure("stopped");
+      ASSERT_TRUE(provider->Shutdown().ok());
+      connection->reject = true;
+      EXPECT_FALSE(provider->Init(with_plan("paid")).ok());
+      events.insert(events.end(), {"STALE", "ERROR PROVIDER_FATAL"});
+      EXPECT_EQ(log.AtLeast(events.size()), events);
+      ASSERT_TRUE(provider->Shutdown().ok());
+    }
+  }
+}
+
 // Conformance passive-read-as-a-request-ends.
 TEST(Provider, ReadingAsAPassivePollEndsMakesNoOther) {
   const auto with_plan = [](const char* plan) {

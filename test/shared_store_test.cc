@@ -560,6 +560,67 @@ TEST_F(SharedStoreTest, ARefreshKeepsRenames) {
   }
 }
 
+// The same for a lock, type or strategy: what FeatureHub sent last is kept,
+// unless a stored copy, or one this process has, is strictly newer.
+TEST_F(SharedStoreTest, KeepsWhatFeatureHubSentAtTheSameVersion) {
+  json locked = F("ling:1");
+  locked["l"] = true;
+  json number = F("ling:1");
+  number["type"] = "NUMBER";
+  number["value"] = 28;
+  json strategies = F("ling:1");
+  strategies["strategies"] = {
+      {{"id", "isaan"}, {"percentage", 1000000}, {"value", "pastry"}}};
+  for (const json& changed : {locked, number, strategies}) {
+    for (const bool full_set : {true, false}) {
+      SCOPED_TRACE(changed.dump());
+      SCOPED_TRACE(full_set ? "full set" : "single feature");
+      FakeServer server;
+      server.Set({"ling:1"});
+      Process process(&server);
+      const auto expect_changed = [&] {
+        const auto held =
+            process.repository->impl().Evaluate("ling", {}, {});
+        ASSERT_NE(held.feature, nullptr);
+        EXPECT_EQ(held.feature->locked, changed.value("l", false));
+        EXPECT_EQ(held.feature->type == FeatureType::kNumber,
+                  changed["type"] == "NUMBER");
+        EXPECT_EQ(held.feature->strategies.size(),
+                  changed.contains("strategies") ? 1u : 0u);
+      };
+      process.repository->NotifyFeatures(Fs({"ling:1"}));
+      if (full_set) {
+        process.repository->NotifyFeatures(json::array({changed}));
+      } else {
+        process.repository->NotifyFeature(changed);
+      }
+      expect_changed();
+      std::this_thread::sleep_for(50ms);
+      // Another process adds a feature, and a refresh loads it.
+      server.Set({"ling:1", "orm:1"});
+      ASSERT_TRUE(
+          Eventually([&] { return process.Held() == Set{"ling:1", "orm:1"}; }));
+      expect_changed();
+      // It is what is written if the store loses its features.
+      std::this_thread::sleep_for(50ms);
+      server.SetText(std::nullopt);
+      process.repository->NotifyFeature(F("orm:2"));
+      ASSERT_TRUE(
+          Eventually([&] { return server.Held() == Set{"ling:1", "orm:2"}; }));
+      {
+        const std::lock_guard<std::mutex> lock(server.mutex);
+        const json written = json::parse(*server.item);
+        EXPECT_EQ(std::count(written.begin(), written.end(), changed), 1)
+            << written;
+      }
+      // One that is newer is used.
+      server.Set({"ling:2", "orm:2"});
+      ASSERT_TRUE(
+          Eventually([&] { return process.Held() == Set{"ling:2", "orm:2"}; }));
+    }
+  }
+}
+
 // Conformance redis-emptied-after-merge.
 TEST_F(SharedStoreTest, WhatAnotherProcessRemovedIsNotWrittenAgain) {
   Process process(&server_, false, 300ms);
