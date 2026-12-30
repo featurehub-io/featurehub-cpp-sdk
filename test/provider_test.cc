@@ -3,6 +3,8 @@
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
+#include <utility>
+
 #include "test/provider_util.h"
 
 namespace featurehub::testing {
@@ -754,6 +756,47 @@ TEST(Provider, AReplacedConnectionIsIgnored) {
       EXPECT_EQ(log.events(), std::vector<std::string>{"READY"});
       EXPECT_TRUE(provider->Shutdown().ok());
     }
+  }
+}
+
+// So is what waited for a listener to return while it was replaced.
+TEST(Provider, AReplacedConnectionsWaitingEventsAreDropped) {
+  const auto features = [](int version) {
+    return json::array({Feature("1", "kwong", version, "NUMBER", version)});
+  };
+  for (const std::string late : {"stale", "rejected"}) {
+    SCOPED_TRACE(late);
+    FakeSource source;
+    source.on_start = [&features](FakeSource& s) {
+      s.repository->NotifyFeatures(features(1));
+    };
+    const auto provider = Make(FakeOptions(source));
+    EventLog log(*provider);
+    std::vector<ConnectionEvent> connection_events;
+    provider->AddConnectionEventListener(
+        [&](ConnectionEvent event) { connection_events.push_back(event); });
+    bool replaced = false;
+    provider->AddEventListener([&](const ProviderEvent&) {
+      if (std::exchange(replaced, true)) return;
+      source.repository->NotifyFeatures(features(2));
+      if (late == "stale") {
+        source.repository->MarkEnvironmentStale();
+      } else {
+        source.repository->NotifyFailure("rejected");
+      }
+      EXPECT_TRUE(provider->Shutdown().ok());
+      EXPECT_TRUE(provider->Init(User("ling")).ok());
+    });
+    EXPECT_TRUE(provider->Init(User("ling")).ok());
+    EXPECT_EQ(log.events(), (std::vector<std::string>{"READY", "READY"}));
+    EXPECT_TRUE(connection_events.empty());
+    EXPECT_FALSE(provider->environment_stale());
+    EXPECT_FALSE(provider->connection_failed());
+    // The new one's own events are still given.
+    source.repository->MarkEnvironmentStale();
+    EXPECT_THAT(log.events(), ElementsAre("READY", "READY", "STALE"));
+    EXPECT_THAT(connection_events,
+                ElementsAre(ConnectionEvent::kEnvironmentStale));
   }
 }
 

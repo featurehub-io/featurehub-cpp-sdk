@@ -239,6 +239,7 @@ class FeatureHubProvider::Core : public std::enable_shared_from_this<Core> {
  private:
   // From one Init to its Shutdown. A provider can be registered again.
   struct Session {
+    uint64_t number = 0;  // 1 for a provider's first
     std::shared_ptr<FeatureRepository> repository;
     std::unique_ptr<Transport> transport;
     // Those attached, or being attached: one that refused may be another
@@ -339,29 +340,45 @@ class FeatureHubProvider::Core : public std::enable_shared_from_this<Core> {
     return session.phase == Session::Phase::kClosed;
   }
 
-  // Called with the lock held; Drain is called once it is released.
-  void PostEvent(ProviderEvent event) {
+  // Called with the lock held; Drain is called once it is released. What still
+  // waits when the session has been replaced is dropped: it would be taken for
+  // the new one's.
+  template <typename Listener, typename Event>
+  void Post(const Session& session, Listener listener, Event event) {
+    dispatcher_.Post([this, number = session.number,
+                      listener = std::move(listener),
+                      event = std::move(event)] {
+      {
+        const std::lock_guard<std::mutex> lock(mutex_);
+        if (number != sessions_) return;
+      }
+      listener(event);
+    });
+  }
+  void PostEvent(const Session& session, const ProviderEvent& event) {
     for (const auto& [id, listener] : event_listeners_) {
-      dispatcher_.Post([listener = listener, event] { listener(event); });
+      Post(session, listener, event);
     }
   }
   void PostReady(Session& session) {
     session.phase = Session::Phase::kReady;
-    PostEvent({ProviderEventType::kReady, {}, std::nullopt, ""});
+    PostEvent(session, {ProviderEventType::kReady, {}, std::nullopt, ""});
     if (session.repository->impl().stopped()) PostStale(session);
   }
   void PostStale(Session& session) {
     if (session.reported_stale) return;
     session.reported_stale = true;
     const std::string failure = session.repository->failure_message();
-    PostEvent({ProviderEventType::kStale,
+    PostEvent(session,
+              {ProviderEventType::kStale,
                {},
                std::nullopt,
                failure.empty() ? "the environment is stale" : failure});
   }
   void PostFatal(Session& session) {
     session.phase = Session::Phase::kFatal;
-    PostEvent({ProviderEventType::kError,
+    PostEvent(session,
+              {ProviderEventType::kError,
                {},
                ErrorCode::kProviderFatal,
                session.repository->failure_message()});
@@ -415,6 +432,7 @@ class FeatureHubProvider::Core : public std::enable_shared_from_this<Core> {
 
   mutable std::mutex mutex_;
   std::shared_ptr<Session> session_;
+  uint64_t sessions_ = 0;  // how many there have been
   std::optional<std::string> user_;  // see UserIn
   int next_listener_ = 1;
   internal::Listeners<EventListener> event_listeners_;
@@ -444,6 +462,7 @@ FeatureHubProvider::Core::StartSession(const Attributes& context,
       // known now, and the first resolution says who the user is.
       if (!user.empty()) known = std::move(user);
     }
+    session->number = ++sessions_;
     session_ = session;
   }
   Listen(session);
@@ -550,7 +569,8 @@ void FeatureHubProvider::Core::Listen(const std::shared_ptr<Session>& session) {
           {
             const std::lock_guard<std::mutex> lock(core.mutex_);
             if (session->phase != Session::Phase::kReady) return;
-            core.PostEvent({ProviderEventType::kConfigurationChanged, keys,
+            core.PostEvent(*session,
+                           {ProviderEventType::kConfigurationChanged, keys,
                             std::nullopt, ""});
           }
           core.Drain();
@@ -648,8 +668,10 @@ absl::Status FeatureHubProvider::Core::FinishInit(
                        : absl::DeadlineExceededError(message);
       if (session->phase == Phase::kInitialising) {
         session->phase = Phase::kTimedOut;
-        PostEvent(
-            {ProviderEventType::kError, {}, ErrorCode::kGeneral, message});
+        PostEvent(*session, {ProviderEventType::kError,
+                             {},
+                             ErrorCode::kGeneral,
+                             message});
       }
     }
   }
@@ -678,7 +700,7 @@ void FeatureHubProvider::Core::OnConnectionEvent(
     const std::lock_guard<std::mutex> lock(mutex_);
     if (session->phase == Session::Phase::kClosed) return;
     for (const auto& [id, listener] : connection_listeners_) {
-      dispatcher_.Post([listener = listener, event] { listener(event); });
+      Post(*session, listener, event);
     }
     // Before the provider is ready, PostReady does this.
     if (session->phase == Session::Phase::kReady) PostStale(*session);
@@ -695,12 +717,10 @@ int FeatureHubProvider::Core::AddConnectionEventListener(
     if (session_ != nullptr) {
       const FeatureRepository& repository = *session_->repository;
       if (repository.connection_failed()) {
-        dispatcher_.Post(
-            [listener] { listener(ConnectionEvent::kConnectionFailed); });
+        Post(*session_, listener, ConnectionEvent::kConnectionFailed);
       }
       if (repository.environment_stale()) {
-        dispatcher_.Post(
-            [listener] { listener(ConnectionEvent::kEnvironmentStale); });
+        Post(*session_, listener, ConnectionEvent::kEnvironmentStale);
       }
     }
     connection_listeners_[id] = std::move(listener);

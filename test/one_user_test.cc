@@ -223,11 +223,16 @@ TEST(OneUser, IsTheSameWhenInitialisedWhileRunning) {
 
     const int requests = server.request_count();
     EXPECT_TRUE(provider->Init(User("")).ok());
+    // A global context's attributes, which are not that user's.
+    EXPECT_TRUE(provider->Init(Anonymous()).ok());
     EXPECT_EQ(provider->Init(User("kornaphat")).code(),
               absl::StatusCode::kInvalidArgument);
     std::this_thread::sleep_for(100ms);
     EXPECT_EQ(server.request_count(), requests);
     EXPECT_EQ(Read(*provider, "who", User("sirilak")), "userkey=sirilak");
+    for (const Request& request : server.requests()) {
+      EXPECT_THAT(request.Header("x-featurehub"), Not(HasSubstr("mango")));
+    }
     EXPECT_EQ(ErrorOf(*provider, User("kornaphat")),
               ErrorCode::kInvalidContext);
   }
