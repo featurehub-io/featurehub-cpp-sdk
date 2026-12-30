@@ -72,14 +72,14 @@ TEST_F(LocalYamlTest, StoreAndInterceptorTogether) {
 
 TEST_F(LocalYamlTest, StoreIds) {
   Write("flagValues: {my-feature: 1, alpha: 1, kwong-pastry: 1}");
-  FeatureRepository repository;
-  ASSERT_TRUE(LocalYamlFeatureStore(file_, quiet_).Attach(repository).ok());
+  const auto repository = std::make_shared<FeatureRepository>();
+  ASSERT_TRUE(LocalYamlFeatureStore(file_, quiet_).Attach({repository}).ok());
   // The ids are the vectors': a deletion by id finds each.
   std::vector<std::string> deleted;
-  repository.AddFeaturesChangedListener(
+  repository->AddFeaturesChangedListener(
       [&deleted](const auto& keys) { deleted.push_back(keys.at(0)); });
   for (const char* const id : {"fe6e9d24", "8ed3f6ad", "51a62218"}) {
-    repository.NotifyDeleteFeature({{"id", id}});
+    repository->NotifyDeleteFeature({{"id", id}});
   }
   EXPECT_EQ(deleted, (std::vector<std::string>{"my-feature", "alpha", "kwong-pastry"}));
 }
@@ -110,12 +110,12 @@ TEST_F(LocalYamlTest, ConvertsToTheFeaturesType) {
 TEST_F(LocalYamlTest, BadFilesGiveNoValues) {
   for (const char* const text : {"flagValues: [", "other: 1", "- a", ""}) {
     Write(text);
-    FeatureRepository repository;
-    EXPECT_TRUE(LocalYamlFeatureStore(file_, quiet_).Attach(repository).ok());
-    EXPECT_EQ(repository.readiness(), Readiness::kNotReady) << text;
+    const auto repository = std::make_shared<FeatureRepository>();
+    EXPECT_TRUE(LocalYamlFeatureStore(file_, quiet_).Attach({repository}).ok());
+    EXPECT_EQ(repository->readiness(), Readiness::kNotReady) << text;
   }
-  FeatureRepository repository;
-  EXPECT_TRUE(LocalYamlFeatureStore("/no/such.yaml", quiet_).Attach(repository).ok());
+  const auto repository = std::make_shared<FeatureRepository>();
+  EXPECT_TRUE(LocalYamlFeatureStore("/no/such.yaml", quiet_).Attach({repository}).ok());
 }
 
 }  // namespace

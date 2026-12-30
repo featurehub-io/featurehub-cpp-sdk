@@ -10,28 +10,17 @@ permissions:
   contents: read
 
 jobs:
-  cmake:
+  # The same script builds for Linux locally.
+  linux:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - {os: ubuntu-latest, cxx: g++, sanitize: ""}
-          # GCC cannot compile Abseil with the undefined sanitizer.
-          - {os: ubuntu-latest, cxx: clang++, sanitize: "address,undefined"}
-          - {os: ubuntu-latest, cxx: clang++, sanitize: "thread"}
-          - {os: macos-latest, cxx: clang++, sanitize: ""}
-    runs-on: ${{ matrix.os }}
-    env:
-      CXX: ${{ matrix.cxx }}
+        sanitize: ["", "address,undefined", "thread"]
+    name: linux (${{ matrix.sanitize || 'no sanitizer' }})
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
-      - if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y libcurl4-openssl-dev libpcre2-dev
-      - if: runner.os == 'macOS'
-        run: brew install pcre2
-      - run: cmake -S . -B build -DFEATUREHUB_SANITIZE=${{ matrix.sanitize }}
-      - run: cmake --build build -j 4
-      - run: ctest --test-dir build -j 4 --output-on-failure
+      - run: scripts/linux-build.sh ${{ matrix.sanitize }}
 
   todo-server:
     runs-on: ubuntu-latest

@@ -1,21 +1,46 @@
 #ifndef FEATUREHUB_STORE_H_
 #define FEATUREHUB_STORE_H_
 
+#include <chrono>
+#include <memory>
+#include <string>
+
 #include "absl/status/status.h"
+#include "featurehub/logger.h"
 #include "featurehub/repository.h"
 
 namespace featurehub {
+
+// What a store is attached to.
+struct FeatureStoreTarget {
+  std::shared_ptr<FeatureRepository> repository;
+  std::string api_key;         // "" if there is none
+  std::string environment_id;  // from the API key
+  bool client_evaluated = false;
+  // The provider has no connection to FeatureHub: see
+  // ProviderOptions::read_only.
+  bool read_only = false;
+  // Attach should not wait longer than this for a slow store.
+  std::chrono::milliseconds max_wait = std::chrono::seconds(10);
+  LogHandler log;
+};
 
 // Supplies features before, or without, FeatureHub: a local file, say.
 class FeatureStore {
  public:
   virtual ~FeatureStore() = default;
 
-  // Loads the store's features with repository.NotifyFeatures(features,
+  // Loads the store's features with repository->NotifyFeatures(features,
   // FeatureSource::kStore). An error is logged, and the provider carries on
   // without the store.
-  virtual absl::Status Attach(FeatureRepository& repository) = 0;
+  virtual absl::Status Attach(const FeatureStoreTarget& target) = 0;
+  // Can be called more than once, but not after Attach has given an error: then
+  // Attach has to clean up itself.
   virtual void Close() {}
+
+  // Whether other processes keep this store up to date, so that it can be a
+  // read-only provider's only source.
+  virtual bool shared() const { return false; }
 };
 
 }  // namespace featurehub

@@ -11,6 +11,7 @@
 #include "absl/strings/match.h"
 #include "absl/strings/numbers.h"
 #include "absl/strings/str_cat.h"
+#include "absl/strings/str_split.h"
 #include "src/limits.h"
 
 namespace featurehub::internal {
@@ -20,6 +21,10 @@ using std::chrono::milliseconds;
 
 // Longer than any real setting, and short enough to add to a clock.
 constexpr milliseconds kLongest = std::chrono::hours(24 * 365 * 10);
+
+// The TypeScript SDK's.
+constexpr std::string_view kNoEnvironment =
+    "3ea0f571-c153-48bf-9543-df76c6f9ca50";
 
 // digits, and optionally "." and more digits
 size_t DecimalLength(std::string_view text) {
@@ -129,6 +134,42 @@ absl::Status ResolveMode(Config* config) {
   return absl::OkStatus();
 }
 
+// Nothing else supplies a read-only provider's features, so what a store would
+// refuse and log is an error here.
+absl::Status ResolveReadOnly(ProviderOptions* options) {
+  options->edge_url.clear();
+  if (options->api_key.empty()) {
+    options->api_key = Environment("FEATUREHUB_CLIENT_API_KEY");
+  }
+  if (options->transport_factory != nullptr) {
+    return absl::InvalidArgumentError(
+        "a read_only provider has no connection: it cannot have a "
+        "transport_factory");
+  }
+  if (!absl::StrContains(options->api_key, '*')) {
+    return absl::InvalidArgumentError(
+        "a read_only provider needs a client-evaluated API key: set api_key, "
+        "or FEATUREHUB_CLIENT_API_KEY");
+  }
+  const std::string environment = EnvironmentId(options->api_key);
+  if (environment.empty() || environment == kNoEnvironment) {
+    return absl::InvalidArgumentError(
+        "a read_only provider needs an API key that names its environment");
+  }
+  auto& stores = options->stores;
+  // Last, or another store's full set would remove its features.
+  const auto shared =
+      std::stable_partition(stores.begin(), stores.end(), [](const auto& store) {
+        return store == nullptr || !store->shared();
+      });
+  if (std::distance(shared, stores.end()) != 1) {
+    return absl::InvalidArgumentError(
+        "a read_only provider needs one shared store, such as "
+        "RedisFeatureStore or MemcacheFeatureStore");
+  }
+  return absl::OkStatus();
+}
+
 absl::Status ResolveReconnectPolicy(ReconnectPolicy* policy,
                                     const LogHandler& log) {
   SetDuration(&policy->network_delay, "FEATUREHUB_SSE_INITIAL_RETRY_DELAY",
@@ -208,6 +249,13 @@ LogHandler DefaultLog() {
   };
 }
 
+std::string EnvironmentId(std::string_view api_key) {
+  const std::vector<std::string_view> parts = absl::StrSplit(api_key, '/');
+  if (parts.size() == 3) return std::string(parts[1]);
+  if (parts.size() == 2) return std::string(parts[0]);
+  return std::string(kNoEnvironment);
+}
+
 absl::Status CheckHeaders(const std::map<std::string, std::string>& headers) {
   for (const auto& [name, value] : headers) {
     const bool valid_name =
@@ -250,14 +298,17 @@ absl::StatusOr<Config> ResolveConfig(ProviderOptions options) {
   if (!resolved.log) resolved.log = DefaultLog();
   const LogHandler& log = resolved.log;
 
-  if (absl::Status status = ResolveEdge(&resolved.edge_url, &resolved.api_key);
+  if (absl::Status status =
+          resolved.read_only
+              ? ResolveReadOnly(&resolved)
+              : ResolveEdge(&resolved.edge_url, &resolved.api_key);
       !status.ok()) {
     return status;
   }
   if (absl::Status status = CheckHeaders(resolved.headers); !status.ok()) {
     return status;
   }
-  const bool has_key = !resolved.api_key.empty();
+  const bool has_key = !resolved.api_key.empty() && !resolved.read_only;
   config.has_source = has_key || resolved.transport_factory != nullptr;
   if (!config.has_source && resolved.stores.empty()) {
     return absl::InvalidArgumentError(

@@ -63,8 +63,7 @@ bool TryScalarOrList(const std::any& value, AttributeValue* out) {
   }
   if (const auto* const list = std::any_cast<std::vector<T>>(&value)) {
     out->is_list = true;
-    // By value, for std::vector<bool>.
-    for (const T element : *list) {
+    for (const auto& element : *list) {
       if constexpr (std::is_pointer_v<T>) {
         if (element == nullptr) continue;
       }

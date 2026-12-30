@@ -75,7 +75,8 @@ class HttpClient {
 };
 
 // FeatureHub Edge's URL followed by `path`, then the query the URL itself had
-// (without the parameters the SDK sends), then `parameters`.
+// (as it is, but without the SDKs' own parameters), then `parameters`. Caches
+// in front of FeatureHub key on it, so every SDK builds exactly the same one.
 std::string EdgeUrl(const std::string& edge_url, const std::string& path,
                     const Headers& parameters);
 

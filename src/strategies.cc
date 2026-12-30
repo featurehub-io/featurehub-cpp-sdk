@@ -355,14 +355,18 @@ std::optional<bool> MatchIpAddress(const StrategyAttribute& attribute,
       attribute.conditional != "EXCLUDES") {
     return false;
   }
+  bool all_valid = true;
   for (const std::string& value : ValueStrings(attribute)) {
     const auto other = ParseIpBlock(value);
-    if (!other) return false;  // an invalid block never matches
-    if (other->Contains(block->network) && other->Contains(block->last())) {
+    if (!other) {
+      all_valid = false;
+    } else if (other->Contains(block->network) &&
+               other->Contains(block->last())) {
       return includes;
     }
   }
-  return !includes;
+  // An address cannot be said to be outside a block that cannot be read.
+  return !includes && all_valid;
 }
 
 // The algorithm

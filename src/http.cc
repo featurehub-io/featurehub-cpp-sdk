@@ -3,6 +3,7 @@
 #include <curl/curl.h>
 
 #include <algorithm>
+#include <cstdlib>
 #include <optional>
 
 #include "absl/strings/ascii.h"
@@ -10,6 +11,7 @@
 #include "absl/strings/numbers.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/str_join.h"
+#include "absl/strings/str_replace.h"
 #include "absl/strings/str_split.h"
 #include "src/js.h"
 
@@ -17,6 +19,38 @@ namespace featurehub::internal {
 namespace {
 
 using Clock = std::chrono::steady_clock;
+
+bool HasEnvironment(const char* name) {
+  const char* const value = std::getenv(name);
+  return value != nullptr && *value != '\0';
+}
+
+// The path and query to send if libcurl would change them, or "". Newer
+// versions make the escapes in a path uppercase (%7e as %7E).
+std::string TargetToKeep(const HttpRequest& request) {
+  const std::string& url = request.url;
+  const size_t scheme = url.find("://");
+  if (scheme == std::string::npos) return "";
+  const size_t path = url.find_first_of("/?", scheme + 3);
+  if (path == std::string::npos || url[path] != '/') return "";
+  const size_t end = std::min(url.find('?', path), url.size());
+  bool changes = false;
+  for (size_t i = path; i + 2 < end; ++i) {
+    if (url[i] == '%' && (absl::ascii_islower(url[i + 1]) ||
+                          absl::ascii_islower(url[i + 2]))) {
+      changes = true;
+    }
+  }
+  if (!changes) return "";
+  // For http, a proxy has to be sent the whole URL, and only libcurl knows
+  // whether it will use one. The path it sends then means the same.
+  const bool may_use_proxy =
+      !request.proxy.empty() || request.configure_curl ||
+      HasEnvironment("http_proxy") || HasEnvironment("all_proxy") ||
+      HasEnvironment("ALL_PROXY");
+  if (!absl::StartsWithIgnoreCase(url, "https:") && may_use_proxy) return "";
+  return url.substr(path);
+}
 
 struct Transfer {
   HttpResponse response;
@@ -76,6 +110,75 @@ size_t OnBody(char* data, size_t size, size_t count, void* user) {
     return 0;
   }
   return length;
+}
+
+int HexDigit(char c) {
+  if (c >= '0' && c <= '9') return c - '0';
+  c = absl::ascii_tolower(static_cast<unsigned char>(c));
+  return c >= 'a' && c <= 'f' ? c - 'a' + 10 : -1;
+}
+
+// Whether there is a % and two hex digits at `at`.
+bool IsEscape(std::string_view text, size_t at) {
+  return text[at] == '%' && at + 2 < text.size() &&
+         HexDigit(text[at + 1]) >= 0 && HexDigit(text[at + 2]) >= 0;
+}
+
+// Whether a part of a query is one of the SDK's parameters, its name escaped or
+// not.
+bool IsSdkParameter(std::string_view part) {
+  const std::string_view written = part.substr(0, part.find('='));
+  std::string name;
+  for (size_t i = 0; i < written.size(); ++i) {
+    if (IsEscape(written, i)) {
+      name.push_back(static_cast<char>(HexDigit(written[i + 1]) * 16 +
+                                       HexDigit(written[i + 2])));
+      i += 2;
+    } else {
+      name.push_back(written[i]);  // no SDK name has a "+", a space or a "%"
+    }
+  }
+  return name == "apiKey" || name == "contextSha" || name == "sdk_version" ||
+         name == "xfeaturehub";
+}
+
+// An Edge URL's own query: tabs and line breaks removed, characters a query
+// cannot have escaped, and the rest as it is, escapes included.
+std::string HostQuery(std::string_view given) {
+  const std::string query =
+      absl::StrReplaceAll(given, {{"\t", ""}, {"\n", ""}, {"\r", ""}});
+  std::string result;
+  for (size_t i = 0; i < query.size(); ++i) {
+    const char c = query[i];
+    if (absl::ascii_isalnum(static_cast<unsigned char>(c)) ||
+        absl::StrContains("-._~!$()*+,;=:@/?&", c) || IsEscape(query, i)) {
+      result.push_back(c);
+    } else {
+      absl::StrAppend(&result, "%",
+                      absl::AsciiStrToUpper(absl::StrCat(absl::Hex(
+                          static_cast<unsigned char>(c), absl::kZeroPad2))));
+    }
+  }
+  return result;
+}
+
+// An Edge URL's base without the "/"s at its end, or the "/features" it may be
+// given with.
+std::string_view TrimBase(std::string_view base) {
+  const auto trim_slashes = [&base] {
+    while (absl::EndsWith(base, "/")) base.remove_suffix(1);
+  };
+  trim_slashes();
+  // Not a server called "features".
+  const size_t scheme = base.find("://");
+  const size_t path =
+      base.find('/', scheme == std::string_view::npos ? 0 : scheme + 3);
+  if (path != std::string_view::npos &&
+      absl::EndsWith(base.substr(path), "/features")) {
+    base.remove_suffix(std::string_view("/features").size());
+    trim_slashes();
+  }
+  return base;
 }
 
 struct EasyDeleter {
@@ -151,6 +254,10 @@ HttpResponse HttpClient::Perform(const HttpRequest& request,
   }
 
   curl_easy_setopt(curl, CURLOPT_URL, request.url.c_str());
+  curl_easy_setopt(curl, CURLOPT_PATH_AS_IS, 1L);
+  if (const std::string target = TargetToKeep(request); !target.empty()) {
+    curl_easy_setopt(curl, CURLOPT_REQUEST_TARGET, target.c_str());
+  }
 #if LIBCURL_VERSION_NUM >= 0x075500
   curl_easy_setopt(curl, CURLOPT_PROTOCOLS_STR, "http,https");
 #else
@@ -253,21 +360,21 @@ HttpResponse HttpClient::Perform(const HttpRequest& request,
 std::string EdgeUrl(const std::string& edge_url, const std::string& path,
                     const Headers& parameters) {
   std::string_view base = edge_url;
+  base = base.substr(0, base.find('#'));
   std::vector<std::string> query;
   if (const size_t mark = base.find('?'); mark != std::string_view::npos) {
+    const std::string host_query = HostQuery(base.substr(mark + 1));
     for (const std::string_view part :
-         absl::StrSplit(base.substr(mark + 1), '&', absl::SkipEmpty())) {
-      const std::string_view name = part.substr(0, part.find('='));
-      if (name != "apiKey" && name != "contextSha" && name != "sdk_version" &&
-          name != "xfeaturehub") {
-        query.emplace_back(part);
-      }
+         absl::StrSplit(host_query, '&', absl::SkipEmpty())) {
+      if (!IsSdkParameter(part)) query.emplace_back(part);
     }
     base = base.substr(0, mark);
   }
-  while (absl::EndsWith(base, "/")) base.remove_suffix(1);
+  base = TrimBase(base);
   for (const auto& [name, value] : parameters) {
-    query.push_back(absl::StrCat(name, "=", EncodeUriComponent(value)));
+    query.push_back(absl::StrCat(
+        name, "=",
+        absl::StrReplaceAll(EncodeUriComponent(value), {{"'", "%27"}})));
   }
   return absl::StrCat(base, path, query.empty() ? "" : "?",
                       absl::StrJoin(query, "&"));

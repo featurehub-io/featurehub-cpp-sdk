@@ -3,6 +3,9 @@
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
+#include <atomic>
+#include <thread>
+
 #include "src/repository_impl.h"
 #include "test/test_server.h"
 
@@ -28,8 +31,10 @@ class RepositoryTest : public ::testing::Test {
   bool Has(const std::string& key) {
     return repository_.impl().Evaluate(key, {}, {}).feature != nullptr;
   }
-  void ChangeContext(const std::string& user) {
-    repository_.impl().ChangeContext({{"userkey", {false, {user}}}});
+  // Always the same user, whose own attribute changes.
+  void ChangeContext(const std::string& snack) {
+    repository_.impl().ChangeContext(
+        {{"userkey", {false, {"ling"}}}, {"snack", {false, {snack}}}});
   }
 
   FeatureRepository repository_;
@@ -43,7 +48,7 @@ TEST_F(RepositoryTest, ReadinessIsBroadcastOnlyWhenItChanges) {
   repository_.NotifyFeatures(json::array({Feature("1", "ling", 2, "STRING", "tofu")}));
   EXPECT_THAT(readiness_, ElementsAre(Readiness::kReady));
   EXPECT_THAT(changes_, ElementsAre(ElementsAre("ling")));
-  ChangeContext("orm");
+  ChangeContext("mango");
   repository_.NotifyFeatures(json::array({Feature("1", "ling", 2, "STRING", "chago")}));
   EXPECT_THAT(readiness_, ElementsAre(Readiness::kReady, Readiness::kStale,
                                       Readiness::kReady));
@@ -84,6 +89,232 @@ TEST_F(RepositoryTest, AKeyTwiceInOneFullSet) {
   repository_.NotifyFeatures(
       json::array({high, Feature("3", "ling-orm", 7, "STRING", "last")}));
   EXPECT_EQ(Value("ling-orm"), "last");
+}
+
+// featurehub-protocol.yaml conformance strategies-only-change.
+TEST_F(RepositoryTest, StrategiesAloneAreAChange) {
+  const auto with = [](const json& strategies) {
+    json feature = Feature("1", "ling", 1, "STRING", "uni");
+    feature["strategies"] = strategies;
+    return feature;
+  };
+  const auto everyone = [](const char* value) {
+    return json::array({{{"id", "s"}, {"value", value}, {"percentage", 1000000}}});
+  };
+  const auto value = [this] {
+    return repository_.impl()
+        .Evaluate("ling", {{"userkey", {false, {"orm"}}}}, {})
+        .value;
+  };
+  for (const auto source : {FeatureSource::kStore, FeatureSource::kFeatureHub}) {
+    changes_.clear();
+    repository_.NotifyFeatures(json::array({with(everyone("tofu"))}), source);
+    EXPECT_EQ(value(), "tofu");
+    changes_.clear();
+    repository_.NotifyFeatures(json::array({with(everyone("chago"))}), source);
+    EXPECT_EQ(value(), "chago");
+    EXPECT_THAT(changes_, ElementsAre(ElementsAre("ling")));
+    repository_.NotifyFeatures(json::array({with(everyone("chago"))}), source);
+    EXPECT_EQ(changes_.size(), 1);
+    repository_.NotifyFeature(with(everyone("char-siu")));
+    EXPECT_EQ(value(), "char-siu");
+    repository_.NotifyFeature(with(everyone("char-siu")));
+    EXPECT_THAT(changes_, ElementsAre(ElementsAre("ling"), ElementsAre("ling")));
+  }
+  // Each part of a strategy counts.
+  json strategy = {{"id", "s"},
+                   {"value", 1},
+                   {"percentage", 5},
+                   {"percentageAttributes", {"userkey"}},
+                   {"attributes",
+                    {{{"conditional", "EQUALS"},
+                      {"fieldName", "country"},
+                      {"type", "STRING"},
+                      {"values", {"thailand"}}}}}};
+  repository_.NotifyFeature(with(json::array({strategy})));
+  const json other = {{"/0/id", "t"},
+                      {"/0/value", 2},
+                      {"/0/percentage", 6},
+                      {"/0/percentageAttributes/0", "session"},
+                      {"/0/attributes/0/conditional", "NOT_EQUALS"},
+                      {"/0/attributes/0/fieldName", "device"},
+                      {"/0/attributes/0/type", "BOOLEAN"},
+                      {"/0/attributes/0/values/0", "isaan"}};
+  json strategies = json::array({strategy});
+  for (const auto& [path, changed] : other.items()) {
+    changes_.clear();
+    strategies[json::json_pointer(path)] = changed;
+    repository_.NotifyFeature(with(strategies));
+    EXPECT_EQ(changes_.size(), 1) << path;
+  }
+  // None, however it is written.
+  repository_.NotifyFeature(with(nullptr));
+  changes_.clear();
+  repository_.NotifyFeature(with(json::array()));
+  repository_.NotifyFeature(Feature("1", "ling", 1, "STRING", "uni"));
+  EXPECT_TRUE(changes_.empty());
+}
+
+// Conformance id-only-change: a percentage is worked out from the id.
+TEST_F(RepositoryTest, TheIdAloneIsAChange) {
+  const auto with = [](const std::string& id) {
+    json feature = Feature(id, "ling-orm", 1, "STRING", "uni");
+    feature["strategies"] =
+        json::array({{{"id", "s"}, {"value", "tofu"}, {"percentage", 500000}}});
+    return json::array({feature});
+  };
+  const auto value = [this] {
+    return repository_.impl()
+        .Evaluate("ling-orm", {{"userkey", {false, {"orm"}}}}, {})
+        .value;
+  };
+  repository_.NotifyFeatures(with("1"));
+  const json before = value();
+  int id = 2;
+  do {
+    ASSERT_LT(id, 50);
+    changes_.clear();
+    repository_.NotifyFeatures(with(std::to_string(id++)));
+    ASSERT_THAT(changes_, ElementsAre(ElementsAre("ling-orm")));
+  } while (value() == before);
+}
+
+// Conformance renamed-feature.
+TEST_F(RepositoryTest, ARenamedFeature) {
+  // FeatureHub gives a renamed feature no new version.
+  for (const json& renamed : {Feature("1", "new", 2, "STRING", "tofu"),
+                              Feature("1", "new", 1, "STRING", "uni")}) {
+    for (const bool full_set : {true, false}) {
+      for (const char* const deleted : {"old", "new"}) {
+        repository_.NotifyFeatures(
+            json::array({Feature("1", "old", 1, "STRING", "uni")}));
+        changes_.clear();
+        full_set ? repository_.NotifyFeatures(json::array({renamed}))
+                 : repository_.NotifyFeature(renamed);
+        EXPECT_FALSE(Has("old"));
+        EXPECT_EQ(Value("new"), renamed["value"]);
+        ASSERT_EQ(changes_.size(), 1);
+        EXPECT_THAT(changes_[0], UnorderedElementsAre("old", "new"));
+        repository_.NotifyDeleteFeature({{"id", "1"}, {"key", deleted}});
+        EXPECT_FALSE(Has("old"));
+        EXPECT_FALSE(Has("new"));
+        EXPECT_EQ(changes_.size(), 2);
+      }
+    }
+  }
+}
+
+// Conformance renamed-feature-late-update.
+TEST_F(RepositoryTest, ALateUpdateFromBeforeARename) {
+  const json late = Feature("1", "old", 1, "STRING", "uni");
+  repository_.NotifyFeatures(json::array({Feature("1", "new", 2, "STRING", "tofu")}));
+  repository_.NotifyFeature(late);
+  repository_.NotifyFeatures(json::array({late}), FeatureSource::kStore);
+  EXPECT_FALSE(Has("old"));
+  EXPECT_EQ(Value("new"), "tofu");
+  EXPECT_TRUE(changes_.empty());
+}
+
+// Conformance renamed-feature-store.
+TEST_F(RepositoryTest, AStoreDoesNotUndoARename) {
+  const json renamed = Feature("1", "new", 1, "STRING", "tofu");
+  const json old = Feature("1", "old", 1, "STRING", "tofu");
+  repository_.NotifyFeatures(json::array({old}), FeatureSource::kStore);
+  repository_.NotifyFeatures(json::array({renamed}));
+  EXPECT_EQ(Value("new"), "tofu");
+  EXPECT_TRUE(Value("old").is_null());
+  std::atomic<int> changes{0};
+  repository_.AddFeaturesChangedListener([&](const auto&) { ++changes; });
+  // Alone, and with a deleted feature that had the new key before.
+  for (const json& stored :
+       {json::array({old}),
+        json::array({old, Feature("2", "new", 1, "STRING", "juad")}),
+        json::array({old, Feature("2", "new", 5, "STRING", "juad")}),
+        json::array({Feature("2", "new", 5, "STRING", "juad"), old}),
+        json::array({Feature("1", "new", 1, "NUMBER", 7)})}) {
+    repository_.NotifyFeatures(stored, FeatureSource::kStore);
+    EXPECT_EQ(Value("new"), "tofu") << stored;
+    EXPECT_TRUE(Value("old").is_null()) << stored;
+  }
+  EXPECT_EQ(changes, 0);
+  repository_.NotifyFeatures(
+      json::array({Feature("1", "newer", 2, "STRING", "uni")}),
+      FeatureSource::kStore);
+  EXPECT_EQ(Value("newer"), "uni");
+  EXPECT_TRUE(Value("new").is_null());
+}
+
+// The store has the feature held, and one made again with its key.
+TEST_F(RepositoryTest, AStoresFeatureMadeAgainWithTheKey) {
+  for (const char* const type : {"STRING", "JSON"}) {
+    FeatureRepository repository;
+    repository.NotifyFeatures(
+        json::array({Feature("1", "kwong", 1, "STRING", "tofu")}));
+    repository.NotifyFeatures(
+        json::array({Feature("1", "kwong", 1, type, "tofu"),
+                     Feature("2", "kwong", 2, "STRING", "uni")}),
+        FeatureSource::kStore);
+    EXPECT_EQ(repository.impl().Evaluate("kwong", {}, {}).value, "uni") << type;
+  }
+}
+
+// It is FeatureHub's set for the current context that counts.
+TEST_F(RepositoryTest, AStoresRenameAfterAContextChange) {
+  ChangeContext("char-siu");
+  repository_.NotifyFeatures(
+      json::array({Feature("1", "new", 1, "STRING", "tofu")}));
+  ChangeContext("mango");
+  repository_.NotifyFeatures(
+      json::array({Feature("1", "old", 1, "STRING", "uni")}),
+      FeatureSource::kStore);
+  EXPECT_EQ(Value("old"), "uni");
+  EXPECT_TRUE(Value("new").is_null());
+}
+
+TEST_F(RepositoryTest, RenamedToAKeyInUse) {
+  const json held = json::array({Feature("1", "old", 1, "STRING", "uni"),
+                                 Feature("2", "new", 5, "STRING", "chago")});
+  repository_.NotifyFeatures(held);
+  // It is refused by the feature with the key, so neither changes.
+  repository_.NotifyFeature(Feature("1", "new", 2, "STRING", "tofu"));
+  EXPECT_EQ(Value("old"), "uni");
+  EXPECT_EQ(Value("new"), "chago");
+  repository_.NotifyFeatures(json::array({Feature("1", "new", 2, "STRING", "tofu")}),
+                             FeatureSource::kStore);
+  EXPECT_EQ(Value("old"), "uni");
+  EXPECT_EQ(Value("new"), "chago");
+  EXPECT_TRUE(changes_.empty());
+  repository_.NotifyFeature(Feature("1", "new", 6, "STRING", "tofu"));
+  EXPECT_FALSE(Has("old"));
+  EXPECT_EQ(Value("new"), "tofu");
+  // Two features that swap their keys, in one set.
+  for (const auto source : {FeatureSource::kFeatureHub, FeatureSource::kStore}) {
+    FeatureRepository swapped;
+    const auto value = [&swapped](const char* key) {
+      return swapped.impl().Evaluate(key, {}, {}).value;
+    };
+    swapped.NotifyFeatures(held);
+    swapped.NotifyFeatures(json::array({Feature("1", "new", 6, "STRING", "uni"),
+                                        Feature("2", "old", 6, "STRING", "chago")}),
+                           source);
+    EXPECT_EQ(value("new"), "uni");
+    EXPECT_EQ(value("old"), "chago");
+  }
+}
+
+// Conformance late-delete, for one the repository itself held before.
+TEST_F(RepositoryTest, ALateDeleteOfAFeatureMadeAgain) {
+  const json first = Feature("1", "ling-orm", 1, "STRING", "uni");
+  const json second = Feature("2", "ling-orm", 1, "STRING", "tofu");
+  for (int how = 0; how < 3; ++how) {
+    repository_.NotifyFeatures(json::array({first}));
+    if (how == 0) repository_.NotifyDeleteFeature({{"id", "1"}});
+    if (how == 1) repository_.NotifyFeatures(json::array());
+    repository_.NotifyFeatures(json::array({second}));
+    repository_.NotifyDeleteFeature({{"id", "1"}, {"key", "ling-orm"}});
+    repository_.NotifyDeleteFeature({{"id", "1"}});
+    EXPECT_EQ(Value("ling-orm"), "tofu") << how;
+  }
 }
 
 TEST_F(RepositoryTest, WithoutAnIdOnlyTheVersionCounts) {
@@ -134,6 +365,24 @@ TEST_F(RepositoryTest, InvalidPayloadsChangeNothing) {
   EXPECT_FALSE(Has("orm"));
 }
 
+TEST_F(RepositoryTest, ADeleteIsMatchedByIdIfBothHaveOne) {
+  json without_id = Feature("", "orm", 1, "STRING", "a");
+  without_id.erase("id");
+  repository_.NotifyFeatures(
+      json::array({Feature("2", "ling", 1, "STRING", "a"), without_id}));
+  const auto held = [this](const char* key) {
+    return repository_.impl().Evaluate(key, {}, {}).feature != nullptr;
+  };
+  repository_.NotifyDeleteFeature({{"key", "ling"}, {"id", "1"}});
+  EXPECT_TRUE(held("ling"));  // made again since
+  repository_.NotifyDeleteFeature({{"key", "ling"}, {"id", "2"}});
+  EXPECT_FALSE(held("ling"));
+  repository_.NotifyDeleteFeature({{"id", "9"}});
+  EXPECT_TRUE(held("orm"));
+  repository_.NotifyDeleteFeature({{"key", "orm"}, {"id", "9"}});
+  EXPECT_FALSE(held("orm"));
+}
+
 TEST_F(RepositoryTest, SingleUpdatesAndDeletes) {
   repository_.NotifyFeatures(json::array({Feature("1", "ling", 1, "STRING", "uni")}));
   repository_.NotifyFeature(Feature("2", "orm", 1, "STRING", "tofu"));
@@ -163,7 +412,7 @@ TEST_F(RepositoryTest, FailureBeforeFeaturesIsFinal) {
 
 TEST_F(RepositoryTest, FailureDuringAContextChangeKeepsTheOldFeatures) {
   repository_.NotifyFeatures(json::array({Feature("1", "ling", 1, "STRING", "uni")}));
-  ChangeContext("orm");
+  ChangeContext("mango");
   repository_.NotifyFailure("rejected");
   EXPECT_THAT(readiness_, ElementsAre(Readiness::kReady, Readiness::kStale));
   EXPECT_TRUE(repository_.connection_failed());
@@ -176,23 +425,23 @@ TEST_F(RepositoryTest, FailureDuringAContextChangeKeepsTheOldFeatures) {
 }
 
 TEST_F(RepositoryTest, ChangingBackToTheHeldContextAsItStops) {
-  ChangeContext("ling");
+  ChangeContext("char-siu");
   repository_.NotifyFeatures(json::array({Feature("1", "f", 1, "STRING", "uni")}));
-  ChangeContext("orm");
-  ChangeContext("ling");
+  ChangeContext("mango");
+  ChangeContext("char-siu");
   EXPECT_FALSE(repository_.impl().HoldsCurrentContext());
   repository_.NotifyFailure("rejected");
   EXPECT_TRUE(repository_.impl().HoldsCurrentContext());
-  ChangeContext("orm");
+  ChangeContext("mango");
   EXPECT_FALSE(repository_.impl().HoldsCurrentContext());
-  ChangeContext("ling");
+  ChangeContext("char-siu");
   EXPECT_TRUE(repository_.impl().HoldsCurrentContext());
 }
 
 TEST_F(RepositoryTest, IgnoresFeaturesForAnEarlierContext) {
   repository_.NotifyFeatures(json::array({Feature("1", "ling", 1, "STRING", "uni")}));
   const uint64_t earlier = repository_.CurrentContext().generation;
-  ChangeContext("orm");
+  ChangeContext("mango");
   EXPECT_EQ(repository_.NotifyFeatures(json::array(), FeatureSource::kFeatureHub,
                                        earlier),
             NotifyResult::kSuperseded);
@@ -200,6 +449,58 @@ TEST_F(RepositoryTest, IgnoresFeaturesForAnEarlierContext) {
             NotifyResult::kSuperseded);
   EXPECT_EQ(repository_.readiness(), Readiness::kStale);
   EXPECT_EQ(Value("ling"), "uni");
+}
+
+// Conformance transport-late-features.
+TEST_F(RepositoryTest, IgnoresHowAnEarlierContextsRequestEnded) {
+  ChangeContext("char-siu");
+  const uint64_t before = repository_.CurrentContext().generation;
+  ChangeContext("mango");
+  const uint64_t after = repository_.CurrentContext().generation;
+  EXPECT_EQ(repository_.NotifyBye(before), NotifyResult::kSuperseded);
+  EXPECT_EQ(repository_.NotifyFailure("rejected", before), NotifyResult::kSuperseded);
+  EXPECT_EQ(repository_.MarkEnvironmentStale(before), NotifyResult::kSuperseded);
+  EXPECT_FALSE(repository_.connection_failed());
+  EXPECT_FALSE(repository_.environment_stale());
+  EXPECT_EQ(repository_.failure_message(), "");
+  EXPECT_TRUE(readiness_.empty());
+  repository_.NotifyFeatures(json::array({Feature("1", "who", 1, "STRING", "mango")}),
+                             FeatureSource::kFeatureHub, after);
+  EXPECT_EQ(Value("who"), "mango");
+  EXPECT_EQ(repository_.NotifyBye(after), NotifyResult::kApplied);
+  EXPECT_EQ(repository_.MarkEnvironmentStale(after), NotifyResult::kApplied);
+  EXPECT_EQ(repository_.NotifyFailure("rejected", after), NotifyResult::kApplied);
+  EXPECT_TRUE(repository_.connection_failed());
+  EXPECT_TRUE(repository_.environment_stale());
+}
+
+TEST(Repository, LateFeaturesWhileTheContextChanges) {
+  FeatureRepository repository;
+  std::atomic<bool> done{false};
+  std::vector<std::thread> sources;
+  for (int i = 0; i < 4; ++i) {
+    sources.emplace_back([&] {
+      while (!done) {
+        const SourceContext context = repository.CurrentContext();
+        std::this_thread::yield();
+        repository.NotifyFeatures(
+            json::array({Feature("1", "who", 1, "STRING", context.header)}),
+            FeatureSource::kFeatureHub, context.generation);
+        repository.NotifyFeature(Feature("1", "who", 1, "STRING", context.header),
+                                 context.generation);
+      }
+    });
+  }
+  for (int i = 0; i < 1000; ++i) {
+    const std::string snack = "mango" + std::to_string(i);
+    repository.impl().ChangeContext(
+        {{"userkey", {false, {"ling"}}}, {"snack", {false, {snack}}}});
+    ASSERT_TRUE(repository.impl().WaitForFeatures(
+        std::chrono::steady_clock::now() + std::chrono::seconds(10)));
+    ASSERT_EQ(repository.impl().Evaluate("who", {}, {}).value, "snack=" + snack + ",userkey=ling");
+  }
+  done = true;
+  for (std::thread& source : sources) source.join();
 }
 
 TEST_F(RepositoryTest, ConnectionEvents) {

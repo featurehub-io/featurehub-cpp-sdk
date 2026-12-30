@@ -84,6 +84,16 @@ void TestServer::Reply::Wait(milliseconds time) {
                              [this] { return server_->stopping_.load(); });
 }
 
+bool TestServer::Reply::WaitForDrop() {
+  while (!server_->stopping_) {
+    pollfd waiting{socket_, POLLIN, 0};
+    if (::poll(&waiting, 1, 20) <= 0) continue;
+    char buffer[256];
+    if (::recv(socket_, buffer, sizeof(buffer), 0) <= 0) return true;
+  }
+  return false;
+}
+
 TestServer::TestServer(Handler handler) : handler_(std::move(handler)) {
   std::signal(SIGPIPE, SIG_IGN);
   listener_ = ::socket(AF_INET, SOCK_STREAM, 0);

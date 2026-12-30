@@ -40,6 +40,37 @@ TEST(FeatureUpdater, Requests) {
   EXPECT_EQ(json::parse(requests[3].body), json({{"lock", true}}));
 }
 
+TEST(FeatureUpdater, AnEdgeUrlWithAQuery) {
+  TestServer server([](const Request&, int, TestServer::Reply& r) { r.Send(200); });
+  for (const char* const path : {"/edge?", "/edge/?"}) {
+    FeatureUpdaterOptions options;
+    options.edge_url = server.url() + path + "tenant=omu%26co&sdk_version=1&b=tofu";
+    options.api_key = "default/isaan/ling*orm";
+    options.headers = {{"x-gateway", "omu"}};
+    const auto updater = FeatureUpdater::Create(options);
+    ASSERT_TRUE(updater.ok());
+    EXPECT_TRUE(updater->Update("omu&co/char-siu?#ลิง", {json(true)}).success());
+    const Request request = server.requests().back();
+    EXPECT_EQ(request.target,
+              "/edge/features/default/isaan/ling*orm/"
+              "omu%26co%2Fchar-siu%3F%23%E0%B8%A5%E0%B8%B4%E0%B8%87"
+              "?tenant=omu%26co&b=tofu");
+    EXPECT_EQ(request.Header("x-gateway"), "omu");
+  }
+}
+
+TEST(FeatureUpdater, TheEdgeUrlsEscapesAreSentAsTheyAre) {
+  TestServer server([](const Request&, int, TestServer::Reply& r) { r.Send(200); });
+  FeatureUpdaterOptions options;
+  options.edge_url = server.url() + "/edge/?" + kEscapes;
+  options.api_key = "default/isaan/ling*orm";
+  const auto updater = FeatureUpdater::Create(options);
+  ASSERT_TRUE(updater.ok());
+  updater->Update("ling", {json(true)});
+  EXPECT_EQ(server.requests().at(0).target,
+            std::string("/edge/features/default/isaan/ling*orm/ling?") + kEscapes);
+}
+
 TEST(FeatureUpdater, Outcomes) {
   const std::vector<std::pair<int, UpdateOutcome>> cases = {
       {200, UpdateOutcome::kApplied},     {201, UpdateOutcome::kApplied},

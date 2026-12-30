@@ -37,6 +37,9 @@ TEST(Regex, SearchesAsJavaScriptDoes) {
            {"^.$", "\r", false},
            {"^.$", "\u2028", false},
            {"ling$", "ling\n", false},
+           {"^.$", "🍍", false},  // two UTF-16 code units
+           {"^..$", "🍍", true},
+           {"^[🍍]$", "🍍", false},
            {R"((a)|\1b)", "b", true},  // a group that took no part is empty
            {R"((?<name>o)rm\k<name>)", "ormo", true},
            {R"(\k<name>)", "k<name>", true},

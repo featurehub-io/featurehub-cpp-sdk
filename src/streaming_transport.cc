@@ -125,7 +125,10 @@ class StreamingTransport::Worker {
         [&parser](std::string_view data) { return parser.Feed(data); });
 
     if (connection.stop) return std::nullopt;
-    if (response.end == HttpResponse::End::kCancelled) return milliseconds(0);
+    if (response.end == HttpResponse::End::kCancelled ||
+        Superseded(context.generation)) {
+      return milliseconds(0);
+    }
 
     // Edge never ends a connection early, so whatever such a one delivered,
     // it does not show that Edge is there. A cache may be replaying it.
@@ -140,7 +143,7 @@ class StreamingTransport::Worker {
     const int status = response.status;
     const bool status_failed = status != 0 && status != 200;
     if (status_failed && !ShouldRetry(status)) {
-      return Stop(absl::StrCat(
+      return Stop(context.generation, absl::StrCat(
           status >= 400 && status < 500
               ? "FeatureHub rejected the API key (HTTP "
               : "streaming got a status that is not retried (HTTP ",
@@ -155,7 +158,8 @@ class StreamingTransport::Worker {
                                  : response.error;
     if (target_.reconnect_policy.max_attempts &&
         failures_ >= *target_.reconnect_policy.max_attempts) {
-      return Stop(absl::StrCat("streaming gave up after ", failures_,
+      return Stop(context.generation,
+                  absl::StrCat("streaming gave up after ", failures_,
                                " failed attempts: ", reason));
     }
     const milliseconds delay =
@@ -165,12 +169,21 @@ class StreamingTransport::Worker {
     target_.log(LogLevel::kInfo, absl::StrCat("streaming: ", reason,
                                               "; reconnecting in ",
                                               delay.count(), "ms"));
-    target_.repository->NotifyBye();
+    target_.repository->NotifyBye(context.generation);
     return delay;
   }
 
-  std::nullopt_t Stop(std::string message) {
-    target_.repository->NotifyFailure(std::move(message));
+  bool Superseded(uint64_t generation) const {
+    return target_.repository->CurrentContext().generation != generation;
+  }
+
+  // For good, unless the connection was for an earlier context: the new one's
+  // finds out for itself.
+  std::optional<milliseconds> Stop(uint64_t generation, std::string message) {
+    if (target_.repository->NotifyFailure(std::move(message), generation) ==
+        NotifyResult::kSuperseded) {
+      return milliseconds(0);
+    }
     return std::nullopt;
   }
 
@@ -244,19 +257,22 @@ class StreamingTransport::Worker {
     } else if (name == "bye") {
       connection->works = true;
       connection->bye = true;
-      repository.NotifyBye();
+      repository.NotifyBye(connection->generation);
       more = false;
     } else if (name == "config") {
       connection->works = true;
       const nlohmann::json config = data();
       if (config.is_object() && config.contains("edge.stale")) {
-        repository.MarkEnvironmentStale();
-        connection->stop = true;
+        connection->stop =
+            repository.MarkEnvironmentStale(connection->generation) !=
+            NotifyResult::kSuperseded;
         more = false;
       }
     } else if (name == "failure") {
-      repository.NotifyFailure("FeatureHub ended the stream with a failure");
-      connection->stop = true;
+      connection->stop =
+          repository.NotifyFailure("FeatureHub ended the stream with a failure",
+                                   connection->generation) !=
+          NotifyResult::kSuperseded;
       more = false;
     }
 
