@@ -135,6 +135,7 @@ class FeatureRepository::Impl {
   std::condition_variable changed_;
   Features features_;
   Readiness readiness_ = Readiness::kNotReady;
+  uint64_t readiness_changes_ = 0;
   bool received_features_ = false;  // a full set, ever
   bool connection_failed_ = false;
   bool environment_stale_ = false;

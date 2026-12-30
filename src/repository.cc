@@ -84,8 +84,17 @@ void FeatureRepository::Impl::Drain() {
 void FeatureRepository::Impl::SetReadiness(Readiness readiness) {
   if (readiness_ == readiness) return;
   readiness_ = readiness;
+  ++readiness_changes_;
+  // One that changes again before a listener's turn comes is not told to it.
   for (const auto& [id, listener] : readiness_listeners_) {
-    dispatcher_.Post([listener = listener, readiness] { listener(readiness); });
+    dispatcher_.Post(
+        [this, listener = listener, readiness, change = readiness_changes_] {
+          {
+            const std::lock_guard<std::mutex> lock(mutex_);
+            if (change != readiness_changes_) return;
+          }
+          listener(readiness);
+        });
   }
 }
 

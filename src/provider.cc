@@ -687,8 +687,12 @@ void FeatureHubProvider::Core::OnReadiness(
     const std::lock_guard<std::mutex> lock(mutex_);
     // Init reports how it went itself; this is for what comes after it gave up.
     if (session->phase != Session::Phase::kTimedOut) return;
-    if (readiness == Readiness::kReady) PostReady(*session);
-    if (readiness == Readiness::kFailed) PostFatal(*session);
+    if (readiness == Readiness::kFailed) {
+      PostFatal(*session);
+    } else if (readiness != Readiness::kNotReady) {
+      // Stale if it changed again at once: it holds features all the same.
+      PostReady(*session);
+    }
   }
   if (readiness == Readiness::kFailed) CloseStores(*session);
   Drain();

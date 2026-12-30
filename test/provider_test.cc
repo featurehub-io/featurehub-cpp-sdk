@@ -3,6 +3,7 @@
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <utility>
 
 #include "test/provider_util.h"
@@ -809,6 +810,216 @@ TEST(Provider, AReplacedConnectionsWaitingEventsAreDropped) {
     EXPECT_THAT(connection_events,
                 ElementsAre(ConnectionEvent::kEnvironmentStale));
   }
+}
+
+// Conformance listeners-still-true.
+TEST(Provider, AListenerIsToldOnlyWhatIsStillTrue) {
+  enum class Then { kReplaced, kReplacedAndFailed, kClosed };
+  for (const bool stale : {false, true}) {
+    for (const Then then :
+         {Then::kReplaced, Then::kReplacedAndFailed, Then::kClosed}) {
+      SCOPED_TRACE(stale);
+      SCOPED_TRACE(static_cast<int>(then));
+      const auto stop = [stale](FeatureRepository& repository) {
+        stale ? repository.MarkEnvironmentStale()
+              : repository.NotifyFailure("rejected");
+      };
+      FakeSource source;
+      bool stop_at_once = false;
+      source.on_start = [&](FakeSource& s) {
+        s.repository->NotifyFeatures(
+            json::array({Feature("1", "kwong", 1, "STRING", "pastry")}));
+        if (stop_at_once) stop(*s.repository);
+      };
+      const auto provider = Make(FakeOptions(source));
+      int first = 0;
+      int second = 0;
+      provider->AddConnectionEventListener([&](ConnectionEvent) {
+        if (++first > 1) return;
+        EXPECT_TRUE(provider->Shutdown().ok());
+        if (then == Then::kClosed) return;
+        stop_at_once = then == Then::kReplacedAndFailed;
+        EXPECT_TRUE(provider->Init(User("ling")).ok());
+      });
+      provider->AddConnectionEventListener([&](ConnectionEvent) { ++second; });
+      EventLog log(*provider);
+      ASSERT_TRUE(provider->Init(User("ling")).ok());
+      // Kept, as a transport would.
+      const std::shared_ptr<FeatureRepository> old = source.repository;
+      stop(*old);
+      EXPECT_EQ(first, then == Then::kReplacedAndFailed ? 2 : 1);
+      EXPECT_EQ(second, then == Then::kReplaced ? 0 : 1);
+      const std::vector<std::string> events = log.events();
+      EXPECT_EQ(std::count(events.begin(), events.end(), "STALE"),
+                then == Then::kReplaced ? 0 : 1);
+    }
+  }
+}
+
+// Conformance replaced-connection-starts-afresh: the provider is shut down and
+// initialised again.
+TEST(Provider, StartsAfreshAfterItsConnectionStopped) {
+  const auto with_plan = [](const char* plan) {
+    return openfeature::EvaluationContext::Builder()
+        .WithTargetingKey("ling")
+        .WithAttribute("plan", plan)
+        .Build();
+  };
+  for (const ConnectMode mode :
+       {ConnectMode::kActivePolling, ConnectMode::kPassivePolling,
+        ConnectMode::kStreaming}) {
+    for (const bool stale : {false, true}) {
+      SCOPED_TRACE(static_cast<int>(mode));
+      SCOPED_TRACE(stale);
+      const bool streaming = mode == ConnectMode::kStreaming;
+      std::atomic<bool> stop{false};
+      std::atomic<int> streams{0};
+      TestServer server([&](const Request& request, int, TestServer::Reply& r) {
+        const json features = json::array(
+            {Feature("1", "who", 1, "STRING", request.Header("x-featurehub"))});
+        if (!streaming) {
+          if (!stop) return r.Send(200, Body(features));
+          return stale ? r.Send(236, Body(features)) : r.Send(403);
+        }
+        if (stop && !stale) return r.Send(403);
+        r.Stream();
+        r.Event("features", features.dump());
+        const int stream = ++streams;
+        for (int i = 0; i < 2000 && !stop && stream == streams; ++i) {
+          std::this_thread::sleep_for(5ms);
+        }
+        if (stop && stale) r.Event("config", R"({"edge.stale":true})");
+        if (stop && stale) r.Hang();
+      });
+      ProviderOptions options =
+          streaming ? OptionsFor(server, kServerKey)
+                    : PollingOptions(server, 30ms, kServerKey, mode);
+      const auto provider = Make(options);
+      EventLog log(*provider);
+      std::atomic<int> told{0};
+      provider->AddConnectionEventListener([&](ConnectionEvent event) {
+        EXPECT_EQ(event, stale ? ConnectionEvent::kEnvironmentStale
+                               : ConnectionEvent::kConnectionFailed);
+        ++told;
+      });
+      std::vector<std::string> events;
+      for (int round = 1; round <= 3; ++round) {
+        stop = false;
+        // Changed while it was stopped: the first request has the new one.
+        const std::string plan = "plan" + std::to_string(round);
+        const std::string wire = "plan=" + plan + ",userkey=ling";
+        const size_t before = server.requests().size();
+        ASSERT_TRUE(provider->Init(with_plan(plan.c_str())).ok());
+        EXPECT_EQ(server.requests().at(before).Header("x-featurehub"), wire);
+        EXPECT_FALSE(provider->connection_failed());
+        EXPECT_FALSE(provider->environment_stale());
+        EXPECT_TRUE(provider->IsReady());
+        EXPECT_EQ(Read(*provider, "who", with_plan(plan.c_str())), wire);
+        // It fetches again: for a change of the user's plan, and updates.
+        EXPECT_EQ(Read(*provider, "who", with_plan("paid")),
+                  "plan=paid,userkey=ling");
+        if (!streaming) {
+          const size_t polls = server.requests().size();
+          EXPECT_TRUE(Eventually([&] {
+            Read(*provider, "who", with_plan("paid"));
+            return server.requests().size() > polls;
+          }));
+        }
+        EXPECT_EQ(told, round - 1);
+
+        stop = true;
+        EXPECT_TRUE(Eventually([&] {
+          Read(*provider, "who", with_plan("paid"));
+          return told == round;
+        }));
+        EXPECT_EQ(provider->connection_failed(), !stale);
+        EXPECT_EQ(provider->environment_stale(), stale);
+        EXPECT_EQ(Read(*provider, "who", with_plan("paid")),
+                  "plan=paid,userkey=ling");
+        events.insert(events.end(), {"READY", "STALE"});
+        EXPECT_EQ(log.AtLeast(events.size()), events);
+        ASSERT_TRUE(provider->Shutdown().ok());
+      }
+      if (stale) continue;
+      // Rejected before any features, and then not.
+      EXPECT_FALSE(provider->Init(with_plan("free")).ok());
+      EXPECT_EQ((*provider->GetStringEvaluation("who", "d", with_plan("free")))
+                    ->GetErrorCode(),
+                ErrorCode::kProviderFatal);
+      ASSERT_TRUE(provider->Shutdown().ok());
+      stop = false;
+      ASSERT_TRUE(provider->Init(with_plan("free")).ok());
+      EXPECT_EQ(Read(*provider, "who", with_plan("free")),
+                "plan=free,userkey=ling");
+      EXPECT_FALSE(provider->connection_failed());
+      ++streams;  // ends the last one
+    }
+  }
+}
+
+// Conformance passive-read-as-a-request-ends.
+TEST(Provider, ReadingAsAPassivePollEndsMakesNoOther) {
+  const auto with_plan = [](const char* plan) {
+    return openfeature::EvaluationContext::Builder()
+        .WithTargetingKey("ling")
+        .WithAttribute("plan", plan)
+        .Build();
+  };
+  for (const auto interval : {0ms, 400ms}) {
+    std::vector<std::thread> runs;
+    for (int run = 0; run < 4; ++run) {
+      runs.emplace_back([&, interval] {
+        TestServer server([](const Request&, int n, TestServer::Reply& r) {
+          std::this_thread::sleep_for(5ms);
+          r.Send(200, Body(json::array({Feature("1", "kwong", n, "NUMBER", n)})));
+        });
+        const auto provider = Make(PollingOptions(
+            server, interval, kServerKey, ConnectMode::kPassivePolling));
+        // Runs once the features can be read and before the request has ended.
+        provider->AddEventListener(
+            [](const ProviderEvent&) { std::this_thread::sleep_for(5ms); });
+        int expected = 0;
+        for (const char* const plan : {"free", "paid", "free", "paid"}) {
+          const auto start = std::chrono::steady_clock::now();
+          std::vector<std::thread> readers;
+          for (int i = 0; i < 4; ++i) {
+            readers.emplace_back([&] {
+              while (std::chrono::steady_clock::now() - start < 60ms) {
+                Read(*provider, "kwong", with_plan(plan));
+              }
+            });
+          }
+          if (expected == 0) {
+            EXPECT_TRUE(provider->Init(with_plan(plan)).ok());
+          }
+          for (std::thread& reader : readers) reader.join();
+          const int requests = server.request_count();
+          // On a busy computer the interval may have passed again.
+          if (interval == 0ms ||
+              std::chrono::steady_clock::now() - start < interval) {
+            EXPECT_EQ(requests, expected + 1);
+          }
+          expected = requests;
+          // The next is asked for after the interval, when a poll is due too.
+          std::this_thread::sleep_for(interval + 20ms);
+        }
+      });
+    }
+    for (std::thread& run : runs) run.join();
+  }
+}
+
+// Features that arrive once the environment is stale make it ready, and stale.
+TEST(Provider, LateFeaturesOfAStaleEnvironment) {
+  FakeSource source;
+  const auto provider = Make(FakeOptions(source));
+  EventLog log(*provider);
+  EXPECT_FALSE(provider->Init(User("ling")).ok());
+  source.repository->MarkEnvironmentStale();
+  source.repository->NotifyFeatures(
+      json::array({Feature("1", "kwong", 1, "STRING", "pastry")}));
+  EXPECT_THAT(log.events(), ElementsAre("ERROR GENERAL", "READY", "STALE"));
+  EXPECT_EQ(Read(*provider, "kwong", User("ling")), "pastry");
 }
 
 TEST(Provider, CustomTransport) {

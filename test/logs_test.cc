@@ -1,6 +1,7 @@
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
+#include "absl/strings/match.h"
 #include "absl/strings/str_cat.h"
 #include "featurehub/feature_updater.h"
 #include "test/provider_util.h"
@@ -23,14 +24,15 @@ class LogsTest : public ::testing::Test {
     const std::lock_guard<std::mutex> lock(mutex_);
     absl::StrAppend(&text_, text, "\n");
   }
+  // Ignoring case, as libraries can write host names in lowercase.
   void ExpectNoSecrets() {
     Add(::testing::internal::GetCapturedStdout());
     Add(::testing::internal::GetCapturedStderr());
     const std::lock_guard<std::mutex> lock(mutex_);
     for (const char* const secret :
-         {"pastry-password", "token", "ling-secret", "apiKey", "contextSha",
+         {"pastry", "token", "ling-secret", "apiKey", "contextSha",
           "isaan-snack", "userkey", "http://"}) {
-      EXPECT_EQ(text_.find(secret), std::string::npos)
+      EXPECT_FALSE(absl::StrContainsIgnoreCase(text_, secret))
           << secret << " is in: " << text_;
     }
   }
@@ -100,8 +102,7 @@ TEST_F(LogsTest, Requests) {
         "http://ling:1/pastry-password@token.invalid",
         "http://ling:1/pastry-password?kwong@token.invalid",
         "http://ling:1/pastry-password#kwong@token.invalid",
-        "http://ling:1/pastry-password%40token.invalid",
-        "http://pastry-password%40token.invalid/"}) {
+        "http://ling:1/pastry-password%40token.invalid"}) {
     for (const ConnectMode mode :
          {ConnectMode::kStreaming, ConnectMode::kPassivePolling}) {
       Run(url, mode, "default/isaan/ling-secret*orm", 200ms);
@@ -126,6 +127,33 @@ TEST_F(LogsTest, Requests) {
     updater.edge_url = url;
     updater.api_key = options.api_key;
     EXPECT_EQ(FeatureUpdater::Create(updater).status().message(), refused);
+  }
+  // Nor is a host name with a % in it, which libcurl would decode and look up.
+  for (const char* const url :
+       {"http://pastry-password%40token.invalid/", "http://pastry-password%2Fx",
+        "http://pastry-password%C3%A9/?token=1",
+        "https://ling:chago@pastry-password%61:80#token",
+        "http://ling:pastry-password%40token"}) {
+    const char* const refused = "the Edge URL is not valid";
+    ProviderOptions options;
+    options.edge_url = url;
+    options.api_key = "default/isaan/ling-secret";
+    options.log = [this](LogLevel, std::string_view message) { Add(message); };
+    EXPECT_EQ(FeatureHubProvider::Create(options).status().message(), refused);
+    FeatureUpdaterOptions updater;
+    updater.edge_url = url;
+    updater.api_key = options.api_key;
+    EXPECT_EQ(FeatureUpdater::Create(updater).status().message(), refused);
+  }
+  // It can be anywhere else.
+  for (const char* const url :
+       {"http://ling%40kwong:always%2Fwonder@isaan.example.com",
+        "http://isaan.example.com/tofu%20", "http://isaan.example.com?a=%40",
+        "http://[fe80::1%25en0]:80/"}) {
+    ProviderOptions options;
+    options.edge_url = url;
+    options.api_key = "default/isaan/ling-secret";
+    EXPECT_TRUE(FeatureHubProvider::Create(options).ok()) << url;
   }
   ExpectNoSecrets();
 }

@@ -96,8 +96,9 @@ class FeatureRepository {
   SourceContext CurrentContext() const;
 
   // Listeners are called one at a time, in the order things happened, on the
-  // thread that caused them. A connection event listener added after an event
-  // is told of it at once.
+  // thread that caused them. A readiness that has changed again before a
+  // listener's turn comes is not told to it. A connection event listener added
+  // after an event is told of it at once.
   int AddReadinessListener(ReadinessListener listener);
   int AddConnectionEventListener(ConnectionEventListener listener);
   int AddFeaturesChangedListener(FeaturesChangedListener listener);

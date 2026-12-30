@@ -643,5 +643,20 @@ TEST_F(RepositoryTest, ConnectionEvents) {
                                 ConnectionEvent::kEnvironmentStale));
 }
 
+// Conformance listeners-still-true.
+TEST(Repository, AReadinessListenerIsNotToldAnEarlierValue) {
+  FeatureRepository repository;
+  std::vector<Readiness> first, second;
+  repository.AddReadinessListener([&](Readiness readiness) {
+    first.push_back(readiness);
+    if (readiness == Readiness::kReady) repository.NotifyFailure("rejected");
+  });
+  repository.AddReadinessListener(
+      [&](Readiness readiness) { second.push_back(readiness); });
+  repository.NotifyFeatures(nlohmann::json::array());
+  EXPECT_THAT(first, ElementsAre(Readiness::kReady, Readiness::kStale));
+  EXPECT_THAT(second, ElementsAre(Readiness::kStale));
+}
+
 }  // namespace
 }  // namespace featurehub
