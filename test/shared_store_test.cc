@@ -526,14 +526,19 @@ TEST_F(SharedStoreTest, ARefreshKeepsRenames) {
   const auto named = [](const std::string& key, const std::string& type) {
     return Feature("1", key, 1, type, "pastry");
   };
-  for (const bool full_set : {true, false}) {
+  for (const auto& [full_set, set_before] :
+       {std::pair(true, true), std::pair(false, true), std::pair(false, false)}) {
     SCOPED_TRACE(full_set ? "full set" : "single feature");
+    SCOPED_TRACE(set_before);
     server_.SetText(json::array({named("kwong", "STRING")}).dump());
     Process process(&server_);
     const auto value = [&process](const char* key) {
       return process.repository->impl().Evaluate(key, {}, {}).value;
     };
-    process.repository->NotifyFeatures(json::array({named("kwong", "STRING")}));
+    if (set_before) {
+      process.repository->NotifyFeatures(
+          json::array({named("kwong", "STRING")}));
+    }
     // The store is not written, as no version is new.
     const json renamed = named("kwong-pastry", "STRING");
     if (full_set) {
@@ -568,10 +573,12 @@ TEST_F(SharedStoreTest, KeepsWhatFeatureHubSentAtTheSameVersion) {
   json number = F("ling:1");
   number["type"] = "NUMBER";
   number["value"] = 28;
+  json value = F("ling:1");
+  value["value"] = "char-siu";
   json strategies = F("ling:1");
   strategies["strategies"] = {
       {{"id", "isaan"}, {"percentage", 1000000}, {"value", "pastry"}}};
-  for (const json& changed : {locked, number, strategies}) {
+  for (const json& changed : {locked, number, value, strategies}) {
     for (const bool full_set : {true, false}) {
       SCOPED_TRACE(changed.dump());
       SCOPED_TRACE(full_set ? "full set" : "single feature");
@@ -582,6 +589,7 @@ TEST_F(SharedStoreTest, KeepsWhatFeatureHubSentAtTheSameVersion) {
         const auto held =
             process.repository->impl().Evaluate("ling", {}, {});
         ASSERT_NE(held.feature, nullptr);
+        EXPECT_EQ(held.feature->value, changed["value"]);
         EXPECT_EQ(held.feature->locked, changed.value("l", false));
         EXPECT_EQ(held.feature->type == FeatureType::kNumber,
                   changed["type"] == "NUMBER");
@@ -783,6 +791,77 @@ TEST_F(SharedStoreTest, AFirstWriteThatWasGivenUpIsTriedAgain) {
     EXPECT_EQ(server.Get(&FakeServer::writes), writes);
     EXPECT_EQ(server.Held(), Set{"none"});
   }
+}
+
+// Conformance store-never-filled. The store could be read, and was empty.
+TEST_F(SharedStoreTest, AStoreThatWasNeverFilledIsWrittenAtARefresh) {
+  for (const bool another_stores : {false, true}) {
+    SCOPED_TRACE(another_stores);
+    FakeServer server;
+    server.SetWritesFail(true);
+    Process process(&server);
+    process.repository->NotifyFeature(F("ling:1"));
+    std::this_thread::sleep_for(100ms);
+    EXPECT_EQ(server.Get(&FakeServer::write_attempts), 0);
+
+    process.repository->NotifyFeatures(Fs({"ling:1", "orm:1", "uni:1"}));
+    ASSERT_TRUE(Eventually([&] { return process.GivenUp() >= 1; }));
+    process.repository->NotifyFeature(F("orm:2"));
+    process.repository->NotifyDeleteFeature(F("uni:1"));
+    ASSERT_TRUE(Eventually([&] { return process.GivenUp() >= 6; }));
+    EXPECT_EQ(server.Held(), Set{"none"});
+    EXPECT_EQ(process.Held(), (Set{"ling:1", "orm:2"}));
+
+    Set expected{"ling:1", "orm:2"};
+    if (another_stores) {
+      server.Set({"ling:3", "tofu:1"});
+      expected = {"ling:3", "orm:2", "tofu:1"};
+      ASSERT_TRUE(Eventually([&] { return process.Held() == expected; }));
+      server.SetWritesFail(false);
+      std::this_thread::sleep_for(100ms);
+      EXPECT_EQ(server.Held(), (Set{"ling:3", "tofu:1"}));
+    } else {
+      server.SetWritesFail(false);
+      EXPECT_TRUE(Eventually([&] { return server.Held() == expected; }));
+    }
+    EXPECT_EQ(process.Held(), expected);
+
+    // From then on a refresh only reads.
+    const int writes = server.Get(&FakeServer::writes);
+    server.SetText(std::nullopt);
+    std::this_thread::sleep_for(100ms);
+    EXPECT_EQ(server.Get(&FakeServer::writes), writes);
+    EXPECT_EQ(server.Held(), Set{"none"});
+    EXPECT_EQ(process.Held(), expected);
+  }
+}
+
+// Another process stores its features between the refresh's read and its write.
+TEST_F(SharedStoreTest, FillingAStoreKeepsWhatAnotherProcessStored) {
+  server_.SetWritesFail(true);
+  Process process(&server_);
+  process.repository->NotifyFeatures(Fs({"ling:1", "orm:1"}));
+  ASSERT_TRUE(Eventually([&] { return process.GivenUp() >= 1; }));
+  std::atomic<bool> stored{false};
+  server_.before_write = [&] {
+    if (!stored.exchange(true)) {
+      server_.Set({"ling:3", "tofu:1"});
+      server_.SetWritesFail(false);
+    }
+  };
+  const Set expected{"ling:3", "orm:1", "tofu:1"};
+  EXPECT_TRUE(Eventually([&] { return server_.Held() == expected; }));
+  EXPECT_TRUE(Eventually([&] { return process.Held() == expected; }));
+}
+
+// One that is too large is not tried again until FeatureHub changes it.
+TEST_F(SharedStoreTest, AStoreThatWasNeverFilledAndASetThatIsTooLarge) {
+  server_.too_large = true;
+  Process process(&server_);
+  process.repository->NotifyFeatures(Fs({"ling:1"}));
+  ASSERT_TRUE(Eventually([&] { return process.GivenUp() == 1; }));
+  Settle();
+  EXPECT_EQ(server_.Get(&FakeServer::write_attempts), 1);
 }
 
 // With no full set, the stored features are loaded though it is given up.

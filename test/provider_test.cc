@@ -957,6 +957,76 @@ TEST(Provider, StartsAfreshAfterItsConnectionStopped) {
   }
 }
 
+// A provider that was rejected is not fatal once it is registered again: when
+// polling passively, a read has to be able to make the next request.
+TEST(Provider, IsNotFatalOnceRegisteredAgain) {
+  std::atomic<int> status{403};
+  TestServer server([&](const Request& request, int, TestServer::Reply& r) {
+    if (status != 200) return r.Send(status);
+    r.Send(200, Body(json::array({Feature("1", "who", 1, "STRING",
+                                          request.Header("x-featurehub"))})));
+  });
+  ProviderOptions options =
+      PollingOptions(server, 30ms, kServerKey, ConnectMode::kPassivePolling);
+  options.wait_for_ready = 20ms;
+  const auto provider = Make(options);
+  EventLog log(*provider);
+  const auto ling = EvaluationContext::Builder()
+                        .WithTargetingKey("ling")
+                        .WithAttribute("plan", "paid")
+                        .Build();
+  OpenFeatureAPI& api = OpenFeatureAPI::GetInstance();
+  api.SetEvaluationContext(ling);
+  api.SetProviderAndWait(provider);
+  EXPECT_EQ(api.GetClient()->GetStringDetails("who", "d").GetErrorCode(),
+            ErrorCode::kProviderFatal);
+  api.Shutdown();
+
+  status = 503;
+  api.SetProviderAndWait(provider);
+  EXPECT_FALSE(provider->connection_failed());
+  EXPECT_EQ(api.GetClient()->GetStringDetails("who", "d").GetErrorCode(),
+            ErrorCode::kProviderNotReady);
+  EXPECT_EQ(log.AtLeast(2), (std::vector<std::string>{"ERROR PROVIDER_FATAL",
+                                                      "ERROR GENERAL"}));
+  status = 200;
+  EXPECT_TRUE(Eventually([&] {
+    return api.GetClient()->GetStringValue("who", "d") ==
+           "plan=paid,userkey=ling";
+  }));
+  EXPECT_EQ(log.AtLeast(3).back(), "READY");
+  api.Shutdown();
+  api.SetEvaluationContext(EvaluationContext::Builder().Build());
+}
+
+// An application's factory can report a failure before it returns.
+TEST(Provider, AFailureWhileTheConnectionIsMade) {
+  FakeSource source;
+  ProviderOptions options = FakeOptions(source);
+  bool reject = false;
+  options.transport_factory = [&, make = source.Factory()](
+                                  const TransportTarget& target) {
+    auto transport = make(target);
+    if (reject) target.repository->NotifyFailure("rejected");
+    return transport;
+  };
+  const auto provider = Make(options);
+  EventLog log(*provider);
+  source.on_start = [](FakeSource& s) {
+    s.repository->NotifyFeatures(
+        json::array({Feature("1", "kwong", 1, "STRING", "pastry")}));
+  };
+  ASSERT_TRUE(provider->Init(EvaluationContext::Builder().Build()).ok());
+  ASSERT_TRUE(provider->Shutdown().ok());
+  reject = true;
+  source.on_start = nullptr;
+  EXPECT_FALSE(provider->Init(EvaluationContext::Builder().Build()).ok());
+  EXPECT_TRUE(provider->connection_failed());
+  EXPECT_EQ(log.AtLeast(2),
+            (std::vector<std::string>{"READY", "ERROR PROVIDER_FATAL"}));
+  ASSERT_TRUE(provider->Shutdown().ok());
+}
+
 // An application's factory can hand out one connection of its own each time,
 // and a new plan's features can have lower versions than the last one's.
 TEST(Provider, StartsAfreshWithTheSameConnectionObject) {

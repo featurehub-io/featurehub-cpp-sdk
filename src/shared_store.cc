@@ -245,9 +245,14 @@ class SharedStore::Worker {
     changed_.notify_all();
   }
 
+  // Whether FeatureHub's full set could not be written, and this process has
+  // never seen any features in the store: writing them cannot bring back one
+  // that was deleted. One that is too large waits for a change.
+  bool IsUnfilled() const { return known_ && !last_ && !too_large_; }
+
   // A store that could not be used at the start is tried again sooner.
   milliseconds Interval() const {
-    return (read_once_ && !first_write_pending_) || read_only_
+    return (read_once_ && !first_write_pending_ && !IsUnfilled()) || read_only_
                ? interval_
                : std::min<milliseconds>(interval_, std::chrono::seconds(10));
   }
@@ -272,8 +277,9 @@ class SharedStore::Worker {
     return stored;
   }
 
-  // Loads what other processes have written. It never writes: a process that
-  // was cut off may hold features that have been deleted since.
+  // Loads what other processes have written. Once the store has had features it
+  // never writes: a process that was cut off may hold some that have been
+  // deleted since.
   void Refresh() {
     const absl::StatusOr<Stored> stored =
         Try([this] { return backend_->Read(last_sha_); });
@@ -299,8 +305,16 @@ class SharedStore::Worker {
       }
     }
     if (early.empty()) {
-      const std::lock_guard<std::mutex> lock(mutex_);
-      if (queue_.empty()) settled_ = true;  // there was nothing to write
+      {
+        const std::lock_guard<std::mutex> lock(mutex_);
+        if (!queue_.empty()) return;  // writing it writes everything
+        settled_ = true;  // there was nothing to write
+      }
+      if (!stored->features && IsUnfilled() && Write(*known_, [](const json&) {
+            return false;
+          }, [](const json&) {})) {
+        Refresh();
+      }
       return;
     }
     for (const RawUpdate& update : early) Apply(update);
@@ -312,18 +326,13 @@ class SharedStore::Worker {
     Features features = *stored.features;
     EraseIf(&features, [this](const json& f) { return IsUnremoved(f); });
     features = Merge(unwritten_, std::move(features));
-    // One with another key stays as it is stored: the repository, which has
-    // the whole set to go by, does not take it.
-    for (json& feature : features) {
-      const auto it = sent_.find(IdOf(feature));
-      if (it != sent_.end() && VersionOf(it->second) == VersionOf(feature) &&
-          Text(it->second, "key") == Text(feature, "key")) {
-        feature = it->second;
-      }
+    Features known = AsSent(features);
+    if (!repository_->impl().NotifyStored(WithoutReplaced(known, features),
+                                          handled_)) {
+      return;
     }
-    if (!repository_->impl().NotifyStored(features, handled_)) return;
     last_sha_ = stored.sha;
-    known_ = AsSent(std::move(features));
+    known_ = std::move(known);
     repository_has_set_ = true;
     settled_ = true;
   }
@@ -577,6 +586,25 @@ class SharedStore::Worker {
       }
     }
     return features;
+  }
+
+  // `known`, which is `stored` as FeatureHub sent it, without what is stored
+  // under a key that FeatureHub has since given to another feature.
+  static json WithoutReplaced(const Features& known, const Features& stored) {
+    const auto is_renamed = [&](size_t i) {
+      return Text(known[i], "key") != Text(stored[i], "key");
+    };
+    std::set<std::string> taken;
+    for (size_t i = 0; i < known.size(); ++i) {
+      if (is_renamed(i)) taken.insert(Text(known[i], "key"));
+    }
+    json kept = json::array();
+    for (size_t i = 0; i < known.size(); ++i) {
+      if (is_renamed(i) || taken.count(Text(known[i], "key")) == 0) {
+        kept.push_back(known[i]);
+      }
+    }
+    return kept;
   }
 
   void ForgetWritten(const Features& stored) {

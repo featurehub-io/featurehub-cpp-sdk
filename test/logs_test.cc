@@ -111,7 +111,8 @@ TEST_F(LogsTest, Requests) {
   }
   // Refused before any request, by a message that has "http://" in it.
   for (const char* const url :
-       {"isaan.example.com", "ling:pastry-password@isaan/?token=1",
+       {"\x01http://pastry-password%61x/", " http://pastry-password%61x/",
+        "isaan.example.com", "ling:pastry-password@isaan/?token=1",
         "ling:pastry-password/kwong", "ling:pastry-password",
         "ling://pastry-password/kwong", "//pastry-password/kwong",
         "http:/ling:pastry-password@isaan.example.com",
@@ -131,7 +132,9 @@ TEST_F(LogsTest, Requests) {
   // Nor is a host name with a % in it, which libcurl would decode and look up.
   for (const char* const url :
        {"http://pastry-password%40token.invalid/", "http://pastry-password%2Fx",
-        "http://pastry-password%C3%A9/?token=1",
+        "http://pastry-password%C3%A9/?token=1", "http://pastry-password%25x/",
+        // libcurl takes these for two slashes.
+        "http:///pastry-password%61x/", "https:///ling@pastry-password%C3%A9",
         "https://ling:chago@pastry-password%61:80#token",
         "http://ling:pastry-password%40token"}) {
     const char* const refused = "the Edge URL is not valid";
