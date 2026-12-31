@@ -246,9 +246,12 @@ class SharedStore::Worker {
   }
 
   // Whether FeatureHub's full set could not be written, and this process has
-  // never seen any features in the store: writing them cannot bring back one
-  // that was deleted. One that is too large waits for a change.
-  bool IsUnfilled() const { return known_ && !last_ && !too_large_; }
+  // never seen any features in the store, not even as it tried: writing them
+  // cannot bring back one that was deleted. One that is too large waits for a
+  // change.
+  bool IsUnfilled() const {
+    return known_ && !last_ && !write_found_features_ && !too_large_;
+  }
 
   // A store that could not be used at the start is tried again sooner.
   milliseconds Interval() const {
@@ -518,6 +521,7 @@ class SharedStore::Worker {
         continue;
       }
       if (stored->features) {
+        write_found_features_ = true;
         for (const json& feature : *stored->features) {
           if (is_removed(feature)) note(feature);
         }
@@ -655,6 +659,7 @@ class SharedStore::Worker {
   bool settled_ = false;
   bool first_write_pending_ = false;
   bool too_large_ = false;  // the last write was
+  bool write_found_features_ = false;  // in the store, if only to then fail
   // Whether the repository has had a full set, from FeatureHub or this store.
   bool repository_has_set_ = false;
   // Of the features last read or written; none while the repository lacks

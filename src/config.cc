@@ -213,8 +213,8 @@ absl::Status ResolveReconnectPolicy(ReconnectPolicy* policy,
 // brackets can have one.
 bool HasEscapedHost(std::string_view url) {
   std::string_view host = url.substr(url.find("://") + 3);
-  // libcurl takes three slashes for two.
-  host.remove_prefix(std::min(host.find_first_not_of('/'), host.size()));
+  // libcurl takes three slashes for two, and others a backslash for one.
+  host.remove_prefix(std::min(host.find_first_not_of("/\\"), host.size()));
   host = host.substr(0, host.find_first_of("/?#"));
   if (const size_t user = host.rfind('@'); user != std::string_view::npos) {
     host = host.substr(user + 1);

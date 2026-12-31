@@ -854,6 +854,64 @@ TEST_F(SharedStoreTest, FillingAStoreKeepsWhatAnotherProcessStored) {
   EXPECT_TRUE(Eventually([&] { return process.Held() == expected; }));
 }
 
+// The write read another process's features and then failed: they have been seen
+// there, so once the store is emptied they may have been deleted.
+TEST_F(SharedStoreTest, AStoreAWriteFoundFeaturesInIsNotFilled) {
+  server_.SetWritesFail(true);
+  std::atomic<bool> stored{false};
+  // Between the read and the write, for the next attempt to find.
+  server_.before_write = [&] {
+    if (!stored.exchange(true)) server_.Set({"ling:1", "tofu:1"});
+  };
+  // Too long an interval for a refresh to find them first.
+  Process process(&server_, false, 300ms, true, 2);
+  process.repository->NotifyFeatures(Fs({"ling:1", "orm:1"}));
+  ASSERT_TRUE(Eventually([&] { return process.GivenUp() == 1; }));
+  EXPECT_EQ(server_.Held(), (Set{"ling:1", "tofu:1"}));
+  server_.SetText(std::nullopt);
+  server_.SetWritesFail(false);
+  Settle();
+  EXPECT_EQ(server_.Get(&FakeServer::writes), 0);
+  EXPECT_EQ(server_.Held(), Set{"none"});
+  // An update from FeatureHub still writes everything.
+  process.repository->NotifyFeature(F("orm:2"));
+  EXPECT_TRUE(
+      Eventually([&] { return server_.Held() == Set{"ling:1", "orm:2"}; }));
+}
+
+// Conformance store-first-write-keeps-others.
+TEST_F(SharedStoreTest, AFirstWriteKeepsWhatOthersStoredSince) {
+  for (const bool between_attempts : {false, true}) {
+    SCOPED_TRACE(between_attempts);
+    FakeServer server;
+    Process process(&server, false, 20ms, false);
+    std::atomic<bool> sent{false};
+    server.after_read = [&] {
+      if (!sent.exchange(true)) {
+        process.repository->NotifyFeatures(Fs({"ling:1", "orm:1"}));
+      }
+    };
+    std::atomic<bool> stored{false};
+    if (between_attempts) {
+      server.before_write = [&] {
+        if (!stored.exchange(true)) server.Set({"tofu:1"});
+      };
+    } else {
+      server.SetWritesFail(true);
+    }
+    ASSERT_TRUE(process.store.Attach(process.target).ok());
+    if (!between_attempts) {
+      ASSERT_TRUE(Eventually([&] { return process.GivenUp() >= 1; }));
+      server.Set({"ling:1", "orm:1", "tofu:1"});
+      server.SetWritesFail(false);
+    }
+    const Set expected{"ling:1", "orm:1", "tofu:1"};
+    EXPECT_TRUE(Eventually([&] { return process.Held() == expected; }));
+    EXPECT_EQ(server.Held(), expected);
+    EXPECT_EQ(process.GivenUp() > 0, !between_attempts);
+  }
+}
+
 // One that is too large is not tried again until FeatureHub changes it.
 TEST_F(SharedStoreTest, AStoreThatWasNeverFilledAndASetThatIsTooLarge) {
   server_.too_large = true;
@@ -1133,6 +1191,167 @@ TEST(Stores, AreOnlyClosedByTheProviderTheyAreAttachedTo) {
   EXPECT_EQ(store->closes, 0);
   EXPECT_TRUE(first->Shutdown().ok());
   EXPECT_EQ(store->closes, 1);
+}
+
+// What the Redis and Memcache stores are, with a server the test controls.
+struct FakeSharedStore : FeatureStore {
+  explicit FakeSharedStore(internal::FakeServer* server)
+      : store({"fake", "featurehub", 1ms, 3, 20ms},
+              [server](const std::string&) {
+                return std::make_unique<internal::FakeBackend>(server);
+              }) {}
+  absl::Status Attach(const FeatureStoreTarget& target) override {
+    return store.Attach(target);
+  }
+  void Close() override { store.Close(); }
+  internal::SharedStore store;
+};
+
+// Conformance replaced-connection-starts-afresh: a store works again once the
+// provider is shut down and initialised again, however the first stopped.
+TEST(Stores, WorkAgainWithTheNextConnection) {
+  for (const int stopped_by : {403, 236, 0}) {
+    for (const bool before_any : {false, true}) {
+      if (before_any && stopped_by != 403) continue;
+      SCOPED_TRACE(stopped_by);
+      SCOPED_TRACE(before_any);
+      std::atomic<int> status{before_any ? 403 : 200};
+      std::atomic<int> version{1};
+      std::atomic<int> sent{0};
+      TestServer server([&](const Request&, int, TestServer::Reply& r) {
+        // Once: another full set would remove what another process stored.
+        const int next = version;
+        if (status == 200 && sent.exchange(next) == next) return r.Send(304);
+        r.Send(status, Body(internal::Fs({"ling:" + std::to_string(next)})));
+      });
+      internal::FakeServer shared;
+      ProviderOptions options = PollingOptions(server, 20ms);
+      options.stores = {std::make_shared<FakeSharedStore>(&shared)};
+      const auto provider = Make(options);
+      const auto nobody = openfeature::EvaluationContext::Builder().Build();
+      EXPECT_EQ(provider->Init(nobody).ok(), !before_any);
+      if (stopped_by != 0) {
+        status = stopped_by;
+        ASSERT_TRUE(Eventually([&] {
+          return provider->connection_failed() || provider->environment_stale();
+        }));
+      }
+      ASSERT_TRUE(provider->Shutdown().ok());
+
+      status = 200;
+      version = 2;
+      ASSERT_TRUE(provider->Init(nobody).ok());
+      EXPECT_TRUE(Eventually([&] { return shared.Held() == internal::Set{"ling:2"}; }));
+      shared.Set({"ling:2", "tofu:1"});
+      EXPECT_TRUE(Eventually([&] {
+        return (*provider->GetStringEvaluation("tofu", "", nobody))
+                   ->GetErrorCode() != openfeature::ErrorCode::kFlagNotFound;
+      }));
+      ASSERT_TRUE(provider->Shutdown().ok());
+    }
+  }
+}
+
+// A store that is slow to attach, or to close, for the session it was in when
+// the provider was shut down and initialised again on another thread.
+struct SlowStore : FeatureStore {
+  absl::Status Attach(const FeatureStoreTarget& target) override {
+    std::unique_lock<std::mutex> lock(mutex);
+    const int number = ++attaches;
+    attached_to = target.repository;
+    changed.notify_all();
+    if (number == 1 && slow_to_attach) {
+      changed.wait_for(lock, 5s, [this] { return closes > 0; });
+      changed.wait_for(lock, 300ms, [this] { return attaches > 1; });
+    }
+    return absl::OkStatus();
+  }
+  void Close() override {
+    std::unique_lock<std::mutex> lock(mutex);
+    attached_to = nullptr;
+    const int number = ++closes;
+    changed.notify_all();
+    if (number == 1 && slow_to_close) {
+      changed.wait_for(lock, 300ms, [this] { return attaches > 1; });
+    }
+  }
+  bool Reached(int SlowStore::*count) {
+    std::unique_lock<std::mutex> lock(mutex);
+    return changed.wait_for(lock, 5s, [&] { return this->*count > 0; });
+  }
+  std::mutex mutex;
+  std::condition_variable changed;
+  bool slow_to_attach = false;
+  bool slow_to_close = false;
+  int attaches = 0;
+  int closes = 0;
+  std::shared_ptr<FeatureRepository> attached_to;
+};
+
+TEST(Stores, AreNotClosedForTheSessionBefore) {
+  for (const bool attaching : {true, false}) {
+    SCOPED_TRACE(attaching);
+    std::atomic<int> status{attaching ? 200 : 403};
+    TestServer server([&](const Request&, int, TestServer::Reply& r) {
+      r.Send(status, Body(internal::Fs({"ling:1"})));
+    });
+    const auto first = std::make_shared<SlowStore>();
+    const auto second = std::make_shared<SlowStore>();
+    first->slow_to_attach = attaching;
+    first->slow_to_close = !attaching;
+    ProviderOptions options = PollingOptions(server, 60s);
+    options.wait_for_ready = 5s;
+    options.stores = {first, second};
+    const auto provider = Make(options);
+    const auto nobody = openfeature::EvaluationContext::Builder().Build();
+    std::thread before([&] { EXPECT_FALSE(provider->Init(nobody).ok()); });
+    // It is attaching them, or closing them as it was rejected.
+    EXPECT_TRUE(first->Reached(attaching ? &SlowStore::attaches
+                                         : &SlowStore::closes));
+    status = 200;
+    ASSERT_TRUE(provider->Shutdown().ok());
+    EXPECT_TRUE(provider->Init(nobody).ok());
+    before.join();
+    EXPECT_NE(first->attached_to, nullptr);
+    EXPECT_NE(second->attached_to, nullptr);
+    EXPECT_EQ(first->attached_to, second->attached_to);
+    ASSERT_TRUE(provider->Shutdown().ok());
+    EXPECT_EQ(first->attached_to, nullptr);
+    EXPECT_EQ(second->attached_to, nullptr);
+  }
+}
+
+// The same on one thread: a listener does it while the first is attached.
+TEST(Stores, ReplacedFromAListenerWhileAttaching) {
+  struct Rejecting : SlowStore {
+    absl::Status Attach(const FeatureStoreTarget& target) override {
+      const absl::Status status = SlowStore::Attach(target);
+      if (attaches == 1) target.repository->NotifyFailure("rejected");
+      return status;
+    }
+  };
+  TestServer server([](const Request&, int, TestServer::Reply& r) {
+    r.Send(200, Body(internal::Fs({"ling:1"})));
+  });
+  const auto first = std::make_shared<Rejecting>();
+  const auto second = std::make_shared<SlowStore>();
+  ProviderOptions options = PollingOptions(server, 60s);
+  options.stores = {first, second};
+  const auto provider = Make(options);
+  const auto nobody = openfeature::EvaluationContext::Builder().Build();
+  provider->AddConnectionEventListener([&](ConnectionEvent) {
+    EXPECT_TRUE(provider->Shutdown().ok());
+    EXPECT_TRUE(provider->Init(nobody).ok());
+  });
+  EXPECT_FALSE(provider->Init(nobody).ok());
+  EXPECT_TRUE(provider->IsReady());
+  EXPECT_NE(first->attached_to, nullptr);
+  EXPECT_EQ(first->attached_to, second->attached_to);
+  EXPECT_EQ(first->attaches, 2);
+  EXPECT_EQ(second->attaches, 1);
+  ASSERT_TRUE(provider->Shutdown().ok());
+  EXPECT_EQ(first->attached_to, nullptr);
+  EXPECT_EQ(second->attached_to, nullptr);
 }
 
 TEST(Stores, AreClosedOnRejectionAndShutdown) {

@@ -1027,6 +1027,158 @@ TEST(Provider, AFailureWhileTheConnectionIsMade) {
   ASSERT_TRUE(provider->Shutdown().ok());
 }
 
+// A listener told of the new connection's failure replaces it again: the newest
+// one is used, for reads and for a change of the user's plan.
+TEST(Provider, ReplacedAgainFromAListener) {
+  const auto with_plan = [](const char* plan) {
+    return EvaluationContext::Builder()
+        .WithTargetingKey("ling")
+        .WithAttribute("plan", plan)
+        .Build();
+  };
+  for (const bool while_made : {true, false}) {
+    SCOPED_TRACE(while_made);
+    struct Connection : Transport {
+      Connection(int n, std::shared_ptr<FeatureRepository> r,
+                 std::vector<std::string>* c)
+          : number(n), repository(std::move(r)), calls(c) {}
+      void Start() override {
+        if (number != 2) Send();
+      }
+      void ContextChanged() override {
+        calls->push_back(std::to_string(number) + " " +
+                         repository->CurrentContext().header);
+        Send();
+      }
+      void Close() override {
+        calls->push_back(std::to_string(number) + " closed");
+      }
+      void Send() {
+        const SourceContext context = repository->CurrentContext();
+        repository->NotifyFeatures(
+            json::array({Feature("1", "who", 1, "STRING",
+                                 std::to_string(number) + context.header)}),
+            FeatureSource::kFeatureHub, context.generation);
+      }
+      const int number;
+      const std::shared_ptr<FeatureRepository> repository;
+      std::vector<std::string>* const calls;
+    };
+    int made = 0;
+    std::vector<std::string> calls;
+    ProviderOptions options;
+    options.send_context = true;
+    options.wait_for_ready = 100ms;
+    options.log = [](LogLevel, std::string_view) {};
+    options.transport_factory = [&](const TransportTarget& target) {
+      auto connection =
+          std::make_unique<Connection>(++made, target.repository, &calls);
+      // The second one's failure: as it is made, or none but a timeout.
+      if (connection->number == 2 && while_made) {
+        target.repository->NotifyFailure("rejected");
+      }
+      return connection;
+    };
+    const auto provider = Make(options);
+    const auto replace = [&] {
+      EXPECT_TRUE(provider->Shutdown().ok());
+      EXPECT_TRUE(provider->Init(with_plan("free")).ok());
+    };
+    provider->AddConnectionEventListener([&](ConnectionEvent) {
+      if (made == 2) replace();
+    });
+    provider->AddEventListener([&](const ProviderEvent& event) {
+      if (event.type == ProviderEventType::kError && made == 2) replace();
+    });
+    ASSERT_TRUE(provider->Init(with_plan("free")).ok());
+    ASSERT_TRUE(provider->Shutdown().ok());
+    (void)provider->Init(with_plan("free"));
+    EXPECT_EQ(made, 3);
+    EXPECT_FALSE(provider->connection_failed());
+    EXPECT_EQ(Read(*provider, "who", with_plan("free")),
+              "3plan=free,userkey=ling");
+    EXPECT_TRUE(provider->SetContext(with_plan("paid")).ok());
+    EXPECT_EQ(Read(*provider, "who", with_plan("paid")),
+              "3plan=paid,userkey=ling");
+    EXPECT_EQ(calls, (std::vector<std::string>{"1 closed", "2 closed",
+                                               "3 plan=paid,userkey=ling"}));
+    ASSERT_TRUE(provider->Shutdown().ok());
+  }
+}
+
+// An application's own connection whose first attempt fails, without being
+// rejected, is told the user's context again when it is set again.
+TEST(Provider, AReplacementThatFailsIsToldTheContextAgain) {
+  FakeSource source;
+  ProviderOptions options = FakeOptions(source);
+  options.send_context = true;
+  options.wait_for_ready = 50ms;
+  const auto send = [](FakeSource& s) {
+    const SourceContext context = s.repository->CurrentContext();
+    s.repository->NotifyFeatures(
+        json::array({Feature("1", "who", 1, "STRING", context.header)}),
+        FeatureSource::kFeatureHub, context.generation);
+  };
+  source.on_start = send;
+  const auto provider = Make(options);
+  ASSERT_TRUE(provider->Init(Eating("tofu")).ok());
+  source.repository->NotifyFailure("stopped");
+  ASSERT_TRUE(provider->Shutdown().ok());
+  source.on_start = nullptr;  // it makes a request, which fails
+  EXPECT_FALSE(provider->Init(Eating("char-siu")).ok());
+  EXPECT_EQ(source.context_changes, 0);
+  source.on_context = send;
+  EXPECT_TRUE(provider->SetContext(Eating("char-siu")).ok());
+  EXPECT_EQ(source.context_changes, 1);
+  EXPECT_EQ(Read(*provider, "who", Eating("char-siu")),
+            SnackHeader("char-siu"));
+  ASSERT_TRUE(provider->Shutdown().ok());
+}
+
+// The user's plan changes while the connection is stopped, or was rejected
+// before any features: the next one asks for the plan it is by then.
+TEST(Provider, APlanThatChangesWhileStopped) {
+  const auto with_plan = [](const std::string& plan) {
+    return EvaluationContext::Builder()
+        .WithTargetingKey("ling")
+        .WithAttribute("plan", plan)
+        .Build();
+  };
+  for (const bool fatal : {false, true}) {
+    for (const std::string last : {"free", "paid"}) {
+      SCOPED_TRACE(fatal);
+      SCOPED_TRACE(last);
+      std::atomic<int> status{fatal ? 403 : 200};
+      TestServer server([&](const Request& request, int, TestServer::Reply& r) {
+        r.Send(status, Body(json::array(
+                           {Feature("1", "who", 1, "STRING",
+                                    request.Header("x-featurehub"))})));
+      });
+      ProviderOptions options = PollingOptions(server, 20ms, kServerKey);
+      options.wait_for_ready = 1s;
+      const auto provider = Make(options);
+      EXPECT_EQ(provider->Init(with_plan("free")).ok(), !fatal);
+      status = 403;
+      ASSERT_TRUE(Eventually([&] { return provider->connection_failed(); }));
+      const size_t before = server.requests().size();
+      for (const std::string plan : {std::string("paid"), last}) {
+        const bool held = !fatal && plan == "free";
+        EXPECT_EQ(provider->SetContext(with_plan(plan)).ok(), held);
+        EXPECT_EQ(Read(*provider, "who", with_plan(plan)),
+                  held ? "plan=free,userkey=ling" : "always wonder");
+      }
+      EXPECT_EQ(server.requests().size(), before);
+      ASSERT_TRUE(provider->Shutdown().ok());
+      status = 200;
+      ASSERT_TRUE(provider->Init(with_plan(last)).ok());
+      const std::string wire = "plan=" + last + ",userkey=ling";
+      EXPECT_EQ(server.requests().at(before).Header("x-featurehub"), wire);
+      EXPECT_EQ(Read(*provider, "who", with_plan(last)), wire);
+      ASSERT_TRUE(provider->Shutdown().ok());
+    }
+  }
+}
+
 // An application's factory can hand out one connection of its own each time,
 // and a new plan's features can have lower versions than the last one's.
 TEST(Provider, StartsAfreshWithTheSameConnectionObject) {

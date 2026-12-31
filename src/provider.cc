@@ -289,6 +289,11 @@ class FeatureHubProvider::Core : public std::enable_shared_from_this<Core> {
     const std::shared_ptr<FeatureRepository> repository_;
   };
   static void CloseSession(Session& session);
+  // Called with attaching_mutex_ held. The stores may be the next session's by
+  // now, which attached them after this one was shut down.
+  void CloseOwnStores(Session& session) const {
+    if (last_to_attach_ == session.number) CloseStores(session);
+  }
   static void CloseStores(Session& session) {
     std::vector<std::shared_ptr<FeatureStore>> stores;
     {
@@ -439,6 +444,11 @@ class FeatureHubProvider::Core : public std::enable_shared_from_this<Core> {
   internal::Listeners<FeatureRepository::ConnectionEventListener>
       connection_listeners_;
   internal::Dispatcher dispatcher_;
+  // Held while a session attaches its stores, or closes them without having
+  // been shut down: the next session attaches the same ones. Recursive, as a
+  // store's features can have a listener shut down and initialise again.
+  std::recursive_mutex attaching_mutex_;
+  uint64_t last_to_attach_ = 0;  // the number of the session that did
 };
 
 absl::StatusOr<std::shared_ptr<FeatureHubProvider::Core::Session>>
@@ -477,7 +487,10 @@ FeatureHubProvider::Core::StartSession(const Attributes& context,
       absl::StrContains(config_.options.api_key, '*');
   store_target.read_only = config_.options.read_only;
   store_target.log = config_.options.log;
+  std::unique_lock<std::recursive_mutex> attaching(attaching_mutex_);
+  last_to_attach_ = session->number;
   for (const auto& store : config_.options.stores) {
+    if (IsClosed(*session)) break;
     if (store == nullptr) continue;
     {
       const std::lock_guard<std::mutex> lock(session->stores_mutex);
@@ -503,9 +516,10 @@ FeatureHubProvider::Core::StartSession(const Attributes& context,
     }
   }
   if (IsClosed(*session)) {  // while they were being attached
-    CloseStores(*session);
+    CloseOwnStores(*session);
     return session;
   }
+  attaching.unlock();
   if (!config_.has_source) return session;
 
   TransportTarget target = config_.target;
@@ -676,7 +690,10 @@ absl::Status FeatureHubProvider::Core::FinishInit(
     }
   }
   // After a timeout they stay: the features may still come from either side.
-  if (fatal) CloseStores(*session);
+  if (fatal) {
+    const std::lock_guard<std::recursive_mutex> lock(attaching_mutex_);
+    CloseOwnStores(*session);
+  }
   Drain();
   return status;
 }
@@ -694,7 +711,10 @@ void FeatureHubProvider::Core::OnReadiness(
       PostReady(*session);
     }
   }
-  if (readiness == Readiness::kFailed) CloseStores(*session);
+  if (readiness == Readiness::kFailed) {
+    const std::lock_guard<std::recursive_mutex> lock(attaching_mutex_);
+    CloseOwnStores(*session);
+  }
   Drain();
 }
 

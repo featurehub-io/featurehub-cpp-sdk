@@ -116,7 +116,8 @@ TEST_F(LogsTest, Requests) {
         "ling:pastry-password/kwong", "ling:pastry-password",
         "ling://pastry-password/kwong", "//pastry-password/kwong",
         "http:/ling:pastry-password@isaan.example.com",
-        "http:ling:pastry-password@isaan.example.com"}) {
+        "http:ling:pastry-password@isaan.example.com",
+        "http:/\\pastry-password%61x/", "http:\\/pastry-password%61x/"}) {
     const char* const refused =
         "the Edge URL must start with http:// or https://";
     ProviderOptions options;
@@ -136,6 +137,8 @@ TEST_F(LogsTest, Requests) {
         // libcurl takes these for two slashes.
         "http:///pastry-password%61x/", "https:///ling@pastry-password%C3%A9",
         "https://ling:chago@pastry-password%61:80#token",
+        "http://\\pastry-password%61x/", "http://\\/pastry-password%61x/",
+        "http:///\\/pastry-password%61x/",
         "http://ling:pastry-password%40token"}) {
     const char* const refused = "the Edge URL is not valid";
     ProviderOptions options;
