@@ -351,9 +351,10 @@ FeatureRepository::Impl::Features FeatureRepository::Impl::MergeStored(
   }
 
   std::vector<Features::const_iterator> kept;
-  for (auto& [key, feature] : incoming) {
+  for (const auto& [key, feature] : incoming) {
     if (applied.count(key) > 0) {
-      updated[key] = std::make_shared<const FeatureState>(std::move(feature));
+      // Copied, as is_free still needs its id.
+      updated[key] = std::make_shared<const FeatureState>(feature);
     } else {
       kept.push_back(FindId(features_, feature.id));
       kept.push_back(features_.find(key));

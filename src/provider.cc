@@ -656,10 +656,12 @@ absl::Status FeatureHubProvider::Core::Init(
     if (!IsForInit(*current, context, failed)) {
       return absl::InvalidArgumentError(kAnotherUser);
     }
-    // The connection is still the last Init's, with the context of that time.
-    if (timed_out) {
-      return FinishInit(current, AskForContext(*current, context, deadline));
-    }
+  }
+  // The connection is still the last Init's, with the context of that time. A
+  // transport_factory's is only told of a context if it is sent one.
+  if (timed_out &&
+      !(config_.client_evaluated && config_.options.transport_factory)) {
+    return FinishInit(current, AskForContext(*current, context, deadline));
   }
   // It goes on as it was, and asks for nothing.
   if (ready) return absl::OkStatus();

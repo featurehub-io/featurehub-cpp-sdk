@@ -636,6 +636,32 @@ TEST(Polling, InitialisingEndsWhenTheOnlyRequestFails) {
   }
 }
 
+// The only request failed: initialising again makes another, with either key.
+TEST(Polling, InitialisingAgainAfterAFailureAsksAgain) {
+  for (const char* const key : {kClientKey, kServerKey}) {
+    for (const ConnectMode mode :
+         {ConnectMode::kActivePolling, ConnectMode::kPassivePolling}) {
+      SCOPED_TRACE(key);
+      SCOPED_TRACE(static_cast<int>(mode));
+      std::atomic<int> failures{2};
+      TestServer server([&](const Request&, int, TestServer::Reply& r) {
+        if (failures-- > 0) return r.Send(500);
+        r.Send(200, Body(nlohmann::json::array(
+                        {Feature("1", "kwong", 1, "STRING", "pastry")})));
+      });
+      const auto provider = Make(PollingOptions(server, 0ms, key, mode));
+      EXPECT_FALSE(provider->Init(User("ling")).ok());
+      EXPECT_FALSE(provider->Init(User("ling")).ok());
+      EXPECT_EQ(server.request_count(), 2);
+      EXPECT_TRUE(provider->Init(User("ling")).ok());
+      EXPECT_EQ(Read(*provider, "kwong", User("ling")), "pastry");
+      // It is running now, and asks for nothing.
+      EXPECT_TRUE(provider->Init(User("ling")).ok());
+      EXPECT_EQ(server.request_count(), 3);
+    }
+  }
+}
+
 // Conformance waiting-zero-interval.
 TEST(Polling, WaitingEndsWhenTheOnlyRequestFails) {
   for (const ConnectMode mode :
