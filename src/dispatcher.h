@@ -95,7 +95,7 @@ class Dispatcher {
     std::unique_lock<std::mutex> lock(mutex_);
     runner_ = std::this_thread::get_id();
     while (!callbacks_.empty()) {
-      const std::function<void()> callback = std::move(callbacks_.front());
+      std::function<void()> callback = std::move(callbacks_.front());
       callbacks_.pop_front();
       lock.unlock();
       try {
@@ -103,6 +103,8 @@ class Dispatcher {
       } catch (...) {
         if (on_error) on_error();
       }
+      // Without the lock: it may hold the last reference to a provider.
+      callback = nullptr;
       lock.lock();
     }
     draining_ = false;

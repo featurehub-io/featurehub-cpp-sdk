@@ -220,21 +220,28 @@ class FeatureHubProvider::Core : public std::enable_shared_from_this<Core> {
     return session_ == nullptr ? nullptr : session_->repository;
   }
 
+  // Let go without the lock: a listener may hold the last reference to the
+  // provider, and this with it.
+  template <typename Listeners>
+  void Remove(Listeners* listeners, int id) {
+    typename Listeners::node_type removed;
+    const std::lock_guard<std::mutex> lock(mutex_);
+    removed = listeners->extract(id);
+  }
+
   int AddEventListener(EventListener listener) {
     const std::lock_guard<std::mutex> lock(mutex_);
     event_listeners_[next_listener_] = std::move(listener);
     return next_listener_++;
   }
   void RemoveEventListener(int id) {
-    const std::lock_guard<std::mutex> lock(mutex_);
-    event_listeners_.erase(id);
+    Remove(&event_listeners_, id);
   }
 
   int AddConnectionEventListener(
       FeatureRepository::ConnectionEventListener listener);
   void RemoveConnectionEventListener(int id) {
-    const std::lock_guard<std::mutex> lock(mutex_);
-    connection_listeners_.erase(id);
+    Remove(&connection_listeners_, id);
   }
 
  private:
@@ -252,6 +259,10 @@ class FeatureHubProvider::Core : public std::enable_shared_from_this<Core> {
     // Held by a resolution with a source that is sent the context: there is
     // one context at a time.
     std::timed_mutex context_mutex;
+    // With that lock: how often SetContext, or a listener that a change was
+    // being told to, has changed the context. A call that it happens to while
+    // it tells listeners does not go back to its own.
+    uint64_t replacements = 0;
 
     enum class Phase { kInitialising, kTimedOut, kReady, kFatal, kClosed };
     // Guarded by the Core's mutex.
@@ -662,8 +673,16 @@ absl::Status FeatureHubProvider::Core::Init(
       !(config_.client_evaluated && config_.options.transport_factory)) {
     return FinishInit(current, AskForContext(*current, context, deadline));
   }
-  // It goes on as it was, and asks for nothing.
-  if (ready) return absl::OkStatus();
+  // It goes on as it was, and asks for nothing. But if its features are a
+  // store's, and its only request has failed, nothing else would ask again.
+  if (ready) {
+    if (config_.client_evaluated && !config_.options.transport_factory &&
+        config_.target.mode != ConnectMode::kStreaming &&
+        config_.target.poll_interval.count() == 0) {
+      AskForContext(*current, context, deadline);
+    }
+    return absl::OkStatus();
+  }
   const Waiting waiting(*current);
   // One that failed before this began to wait is asked for again.
   if (config_.target.mode == ConnectMode::kPassivePolling) {
@@ -810,8 +829,13 @@ bool FeatureHubProvider::Core::HoldContext(Session& session,
     transport.ContextChanged();
   };
   const Waiting waiting(session);
+  // Whose listeners this thread is telling.
+  static thread_local const Session* telling = nullptr;
+  const bool is_set = ask_again;  // not by a resolution
+  bool replaced = false;
   for (bool asked = false;; ask_again = false) {
-    const bool changed = repository.ChangeContext(context);
+    const bool changed = !replaced && repository.ChangeContext(context);
+    if (changed && (is_set || telling == &session)) ++session.replacements;
     if (repository.HoldsCurrentContext()) {
       // They may be a store's, and the source's request have failed.
       if (ask_again && !repository.stopped() &&
@@ -835,11 +859,18 @@ bool FeatureHubProvider::Core::HoldContext(Session& session,
       }
     }
     if (!deferral.HasWaiting()) return repository.WaitForFeatures(deadline);
-    // Listeners are told now, rather than once the features are here. Another
-    // resolution may change the context meanwhile.
+    // Listeners are told now, rather than once the features are here. One may
+    // change the context again: that is the one to wait for then, though a
+    // resolution never uses another context's features. A resolution on another
+    // thread may do so too, but this one then changes it back.
+    const uint64_t replacements = session.replacements;
+    const Session* const was_telling = std::exchange(telling, &session);
     lock.unlock();
     deferral.Tell();
+    telling = was_telling;
     if (!lock.try_lock_until(deadline)) return false;
+    replaced = replaced || session.replacements != replacements;
+    if (replaced && !is_set) return false;
   }
 }
 

@@ -369,7 +369,8 @@ features. The key is not sent anywhere.
 ## Other sources of features
 
 A `FeatureStore` (`featurehub/store.h`) gives the provider features before it
-connects. A `transport_factory` (`featurehub/transport.h`) replaces the
+connects. It must notify them with `FeatureSource::kStore`: without that, they
+are taken for FeatureHub's. A `transport_factory` (`featurehub/transport.h`) replaces the
 connection altogether: a `Transport` gives the features it receives to the
 `FeatureRepository`. If `send_context` is set, it should also give the
 `generation` of the context they were fetched for. Features or failures that

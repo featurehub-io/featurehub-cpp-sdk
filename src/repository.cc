@@ -77,13 +77,15 @@ void FeatureRepository::Impl::Log(LogLevel level,
 }
 
 void FeatureRepository::Impl::Drain() {
+  // A listener may let go of the last reference to its provider.
+  const std::shared_ptr<Impl> self = shared_from_this();
   if (dispatcher_.IsDeferred()) return;
   const auto on_error = [this] {
     Log(LogLevel::kError, "a feature listener threw an exception");
   };
   provider_dispatcher_.Drain(on_error);
   if (provider_.drain) provider_.drain();
-  dispatcher_.DrainApplications(shared_from_this(), on_error);
+  dispatcher_.DrainApplications(self, on_error);
 }
 
 void FeatureRepository::Impl::SetReadiness(Readiness readiness) {
@@ -315,20 +317,34 @@ FeatureRepository::Impl::Features FeatureRepository::Impl::MergeStored(
     const std::vector<FeatureState>& stored) const {
   Features updated;
   std::set<std::string> kept_ids;
+  std::vector<Features::const_iterator> kept;
   if (source_generation_ == context_.generation) {
-    // Once FeatureHub has sent its features, a store's copy with the same
-    // version and another key or type is out of date. The one held stays: a
-    // renamed one whatever else the store has under its new key.
+    // Once FeatureHub has sent its features, a copy under another key than the
+    // one held, and no newer, is from before a rename. The one held stays,
+    // whatever else the store has under its new key.
     for (const FeatureState& copy : stored) {
       const auto held = FindId(features_, copy.id);
-      if (held == features_.end() || held->second->version != copy.version) {
-        continue;
-      }
-      if (held->first != copy.key ||
-          (held->second->type != copy.type &&
-           incoming.at(copy.key).id == copy.id)) {
+      if (held != features_.end() && held->first != copy.key &&
+          copy.version <= held->second->version) {
         updated[held->first] = held->second;
         kept_ids.insert(copy.id);
+        kept.push_back(features_.find(copy.key));
+      }
+    }
+    // Such copies are set aside before one is taken for each key.
+    if (!kept_ids.empty()) {
+      incoming.clear();
+      for (const FeatureState& copy : stored) {
+        if (kept_ids.count(copy.id) == 0) incoming[copy.key] = copy;
+      }
+    }
+    // One with the same version and another type is out of date too.
+    for (const auto& [key, copy] : incoming) {
+      const auto held = FindId(features_, copy.id);
+      if (held != features_.end() && held->first == key &&
+          held->second->version == copy.version &&
+          held->second->type != copy.type) {
+        updated[key] = held->second;
       }
     }
   }
@@ -336,7 +352,7 @@ FeatureRepository::Impl::Features FeatureRepository::Impl::MergeStored(
   std::set<std::string> applied;  // keys
   for (const auto& [key, feature] : incoming) {
     const auto same = FindId(features_, feature.id);
-    if (kept_ids.count(feature.id) == 0 && updated.count(key) == 0 &&
+    if (updated.count(key) == 0 &&
         (same == features_.end() || Replaces(feature, *same->second, false))) {
       applied.insert(key);
     }
@@ -366,7 +382,6 @@ FeatureRepository::Impl::Features FeatureRepository::Impl::MergeStored(
     }
   }
 
-  std::vector<Features::const_iterator> kept;
   for (const auto& [key, feature] : incoming) {
     if (applied.count(key) > 0) {
       // Copied, as is_free still needs its id.
@@ -666,10 +681,14 @@ int FeatureRepository::AddFeaturesChangedListener(
 }
 
 void FeatureRepository::RemoveListener(int id) {
+  // Let go without the lock: one may hold the last reference to a provider.
+  decltype(impl_->readiness_listeners_)::node_type readiness;
+  decltype(impl_->connection_listeners_)::node_type connection;
+  decltype(impl_->features_listeners_)::node_type features;
   const std::lock_guard<std::mutex> lock(impl_->mutex_);
-  impl_->readiness_listeners_.erase(id);
-  impl_->connection_listeners_.erase(id);
-  impl_->features_listeners_.erase(id);
+  readiness = impl_->readiness_listeners_.extract(id);
+  connection = impl_->connection_listeners_.extract(id);
+  features = impl_->features_listeners_.extract(id);
 }
 
 }  // namespace featurehub

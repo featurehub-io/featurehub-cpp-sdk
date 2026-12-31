@@ -578,7 +578,12 @@ TEST(Polling, QuickContextChangesAreOneRequestForEach) {
     for (std::thread& thread : threads) {
       if (thread.joinable()) thread.join();
     }
-    EXPECT_EQ(server.request_count(), 6);
+    if (at_once) {  // one replaced at once need not be asked for
+      EXPECT_LE(server.request_count(), 6);
+      EXPECT_GE(server.request_count(), 2);
+    } else {
+      EXPECT_EQ(server.request_count(), 6);
+    }
     EXPECT_EQ(MostForOneContext(server), 1);
   }
 }
@@ -658,6 +663,35 @@ TEST(Polling, InitialisingAgainAfterAFailureAsksAgain) {
       // It is running now, and asks for nothing.
       EXPECT_TRUE(provider->Init(User("ling")).ok());
       EXPECT_EQ(server.request_count(), 3);
+    }
+  }
+}
+
+// The same when a store's features have made it ready.
+TEST(Polling, InitialisingAgainWithAStoresFeaturesAsksAgain) {
+  struct Store : FeatureStore {
+    absl::Status Attach(const FeatureStoreTarget& target) override {
+      target.repository->NotifyFeatures(
+          json::array({Feature("1", "kwong", 0, "STRING", "stored")}),
+          FeatureSource::kStore);
+      return absl::OkStatus();
+    }
+  };
+  for (const ConnectMode mode :
+       {ConnectMode::kActivePolling, ConnectMode::kPassivePolling}) {
+    SCOPED_TRACE(static_cast<int>(mode));
+    TestServer server([](const Request&, int n, Reply& r) {
+      n < 3 ? r.Send(503) : r.Send(200, kPastry);
+    });
+    ProviderOptions options = PollingOptions(server, 0ms, kClientKey, mode);
+    options.stores = {std::make_shared<Store>()};
+    const auto provider = Make(options);
+    for (int requests = 1; requests <= 5; ++requests) {
+      ASSERT_TRUE(provider->Init(User("ling")).ok());
+      std::this_thread::sleep_for(100ms);
+      EXPECT_EQ(server.request_count(), std::min(requests, 3));
+      EXPECT_EQ(Read(*provider, "kwong", User("ling")),
+                requests < 3 ? "stored" : "pastry");
     }
   }
 }
