@@ -149,7 +149,8 @@ class SharedStoreTest : public ::testing::Test {
     // As a provider does when it is shut down: the listeners use this.
     ~Process() {
       store.Close();
-      repository->impl().WaitForListeners();
+      repository->impl().WaitForListeners(
+          std::chrono::steady_clock::now() + 1s);
     }
     std::set<std::string> Held() {
       std::set<std::string> held;
@@ -842,6 +843,34 @@ TEST_F(SharedStoreTest, AStoreThatWasNeverFilledIsWrittenAtARefresh) {
   }
 }
 
+// A lock has no new version, but is still part of what was given up.
+TEST_F(SharedStoreTest, AWriteOfALockThatWasGivenUp) {
+  json locked = F("ling:1");
+  locked["l"] = true;
+  for (const bool first_read_fails : {false, true}) {
+    SCOPED_TRACE(first_read_fails);
+    FakeServer server;
+    server.SetWritesFail(true);
+    server.SetDown(first_read_fails);
+    Process process(&server);
+    process.repository->NotifyFeatures(Fs({"ling:1", "orm:1"}));
+    if (first_read_fails) {
+      std::this_thread::sleep_for(50ms);
+      server.SetDown(false);
+    }
+    ASSERT_TRUE(Eventually([&] { return process.GivenUp() >= 1; }));
+    process.repository->NotifyFeature(locked);
+    const size_t given_up = process.GivenUp();
+    ASSERT_TRUE(Eventually([&] { return process.GivenUp() >= given_up + 3; }));
+    server.SetWritesFail(false);
+    ASSERT_TRUE(Eventually(
+        [&] { return server.Held() == Set{"ling:1", "orm:1"}; }));
+    const std::lock_guard<std::mutex> lock(server.mutex);
+    const json written = json::parse(*server.item);
+    EXPECT_EQ(std::count(written.begin(), written.end(), locked), 1) << written;
+  }
+}
+
 // Conformance redis-follows-first: an update with the full set's version, sent
 // before the store can be read, replaces what the set had. An older one does not.
 TEST_F(SharedStoreTest, AnUpdateAtTheSameVersionBeforeTheFirstRead) {
@@ -864,16 +893,15 @@ TEST_F(SharedStoreTest, AnUpdateAtTheSameVersionBeforeTheFirstRead) {
 // Another process stores its features between the refresh's read and its write.
 TEST_F(SharedStoreTest, FillingAStoreKeepsWhatAnotherProcessStored) {
   server_.SetWritesFail(true);
-  Process process(&server_);
-  process.repository->NotifyFeatures(Fs({"ling:1", "orm:1"}));
-  ASSERT_TRUE(Eventually([&] { return process.GivenUp() >= 1; }));
-  std::atomic<bool> stored{false};
+  std::atomic<int> attempts{0};
   server_.before_write = [&] {
-    if (!stored.exchange(true)) {
+    if (++attempts == 4) {  // the first of the refresh's three
       server_.Set({"ling:3", "tofu:1"});
       server_.SetWritesFail(false);
     }
   };
+  Process process(&server_);
+  process.repository->NotifyFeatures(Fs({"ling:1", "orm:1"}));
   const Set expected{"ling:3", "orm:1", "tofu:1"};
   EXPECT_TRUE(Eventually([&] { return server_.Held() == expected; }));
   EXPECT_TRUE(Eventually([&] { return process.Held() == expected; }));
@@ -1469,8 +1497,8 @@ TEST(Stores, AListenerThatWaitsForAnotherThread) {
   };
   for (const bool attaching : {false, true}) {
     SCOPED_TRACE(attaching);
-    TestServer server([](const Request&, int n, TestServer::Reply& r) {
-      n == 1 ? r.Send(200, Body(internal::Fs({"ling:1"}))) : r.Send(304);
+    TestServer server([](const Request&, int, TestServer::Reply& r) {
+      r.Send(200, Body(internal::Fs({"ling:1"})));
     });
     internal::FakeServer shared;
     ProviderOptions options = PollingOptions(server, 60s);

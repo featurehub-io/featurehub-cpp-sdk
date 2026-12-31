@@ -2,8 +2,6 @@
 
 #include <algorithm>
 #include <set>
-#include <system_error>
-#include <thread>
 #include <utility>
 
 #include "absl/strings/str_cat.h"
@@ -79,19 +77,13 @@ void FeatureRepository::Impl::Log(LogLevel level,
 }
 
 void FeatureRepository::Impl::Drain() {
+  if (dispatcher_.IsDeferred()) return;
   const auto on_error = [this] {
     Log(LogLevel::kError, "a feature listener threw an exception");
   };
-  if (!internal::WorkerThread::IsCurrent()) return dispatcher_.Drain(on_error);
-  if (!dispatcher_.Claim(true)) return;
-  const auto run = [self = shared_from_this(), on_error] {
-    self->dispatcher_.Run(on_error);
-  };
-  try {
-    std::thread(run).detach();
-  } catch (const std::system_error&) {  // there can be no more threads
-    run();
-  }
+  provider_dispatcher_.Drain(on_error);
+  if (provider_.drain) provider_.drain();
+  dispatcher_.DrainApplications(shared_from_this(), on_error);
 }
 
 void FeatureRepository::Impl::SetReadiness(Readiness readiness) {
@@ -99,19 +91,27 @@ void FeatureRepository::Impl::SetReadiness(Readiness readiness) {
   readiness_ = readiness;
   ++readiness_changes_;
   // One that changes again before a listener's turn comes is not told to it.
-  for (const auto& [id, listener] : readiness_listeners_) {
-    dispatcher_.Post(
-        [this, listener = listener, readiness, change = readiness_changes_] {
+  const auto post = [&](internal::Dispatcher& dispatcher,
+                        const ReadinessListener& listener) {
+    dispatcher.Post(
+        [this, listener, readiness, change = readiness_changes_] {
           {
             const std::lock_guard<std::mutex> lock(mutex_);
             if (change != readiness_changes_) return;
           }
           listener(readiness);
         });
+  };
+  if (provider_.readiness) post(provider_dispatcher_, provider_.readiness);
+  for (const auto& [id, listener] : readiness_listeners_) {
+    post(dispatcher_, listener);
   }
 }
 
 void FeatureRepository::Impl::PostConnectionEvent(ConnectionEvent event) {
+  if (provider_.connection) {
+    provider_dispatcher_.Post([this, event] { provider_.connection(event); });
+  }
   for (const auto& [id, listener] : connection_listeners_) {
     dispatcher_.Post([listener = listener, event] { listener(event); });
   }
@@ -120,6 +120,9 @@ void FeatureRepository::Impl::PostConnectionEvent(ConnectionEvent event) {
 void FeatureRepository::Impl::PostFeaturesChanged(
     std::vector<std::string> keys) {
   if (keys.empty()) return;
+  if (provider_.features) {
+    provider_dispatcher_.Post([this, keys] { provider_.features(keys); });
+  }
   for (const auto& [id, listener] : features_listeners_) {
     dispatcher_.Post([listener = listener, keys] { listener(keys); });
   }

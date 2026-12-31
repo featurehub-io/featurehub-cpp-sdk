@@ -291,7 +291,7 @@ class FeatureHubProvider::Core : public std::enable_shared_from_this<Core> {
    private:
     const std::shared_ptr<FeatureRepository> repository_;
   };
-  static void CloseSession(Session& session);
+  void CloseSession(Session& session);
   // Called after LockStores. The stores may be the next session's by
   // now, which attached them after this one was shut down.
   void CloseOwnStores(Session& session) const {
@@ -402,7 +402,7 @@ class FeatureHubProvider::Core : public std::enable_shared_from_this<Core> {
                session.repository->failure_message()});
   }
   void Drain() {
-    dispatcher_.Drain([this] {
+    dispatcher_.DrainApplications(shared_from_this(), [this] {
       config_.options.log(LogLevel::kError,
                           "an event listener threw an exception");
     });
@@ -477,6 +477,7 @@ FeatureHubProvider::Core::StartSession(const Attributes& context,
   repository.impl().SetLog(config_.options.log);
   if (!config_.client_evaluated) repository.impl().ChangeContext(context);
   session->first_generation = repository.CurrentContext().generation;
+  Listen(session);  // before another thread can use it
   {
     std::string user = UserOf(context);
     const std::lock_guard<std::mutex> lock(mutex_);
@@ -493,7 +494,6 @@ FeatureHubProvider::Core::StartSession(const Attributes& context,
     session->number = ++sessions_;
     session_ = session;
   }
-  Listen(session);
 
   // Stored features are available before the connection starts.
   FeatureStoreTarget store_target;
@@ -591,30 +591,29 @@ void FeatureHubProvider::Core::Listen(const std::shared_ptr<Session>& session) {
     const auto session = weak_session.lock();
     if (core != nullptr && session != nullptr) call(*core, session);
   };
-  FeatureRepository& repository = *session->repository;
-  repository.AddReadinessListener([with](Readiness readiness) {
+  FeatureRepository::Impl::ProviderListeners listeners;
+  listeners.readiness = [with](Readiness readiness) {
     with([readiness](Core& core, const std::shared_ptr<Session>& session) {
       core.OnReadiness(session, readiness);
     });
-  });
-  repository.AddConnectionEventListener([with](ConnectionEvent event) {
+  };
+  listeners.connection = [with](ConnectionEvent event) {
     with([event](Core& core, const std::shared_ptr<Session>& session) {
       core.OnConnectionEvent(session, event);
     });
-  });
-  repository.AddFeaturesChangedListener(
-      [with](const std::vector<std::string>& keys) {
-        with([&keys](Core& core, const std::shared_ptr<Session>& session) {
-          {
-            const std::lock_guard<std::mutex> lock(core.mutex_);
-            if (session->phase != Session::Phase::kReady) return;
-            core.PostEvent(*session,
-                           {ProviderEventType::kConfigurationChanged, keys,
-                            std::nullopt, ""});
-          }
-          core.Drain();
-        });
-      });
+  };
+  listeners.features = [with](const std::vector<std::string>& keys) {
+    with([&keys](Core& core, const std::shared_ptr<Session>& session) {
+      const std::lock_guard<std::mutex> lock(core.mutex_);
+      if (session->phase != Session::Phase::kReady) return;
+      core.PostEvent(*session, {ProviderEventType::kConfigurationChanged, keys,
+                                std::nullopt, ""});
+    });
+  };
+  listeners.drain = [weak_core] {
+    if (const auto core = weak_core.lock()) core->Drain();
+  };
+  session->repository->impl().SetProviderListeners(std::move(listeners));
 }
 
 absl::Status FeatureHubProvider::Core::Init(
@@ -742,7 +741,6 @@ void FeatureHubProvider::Core::OnReadiness(
     const auto lock = LockStores();
     CloseOwnStores(*session);
   }
-  Drain();
 }
 
 void FeatureHubProvider::Core::OnConnectionEvent(
@@ -756,7 +754,6 @@ void FeatureHubProvider::Core::OnConnectionEvent(
     // Before the provider is ready, PostReady does this.
     if (session->phase == Session::Phase::kReady) PostStale(*session);
   }
-  Drain();
 }
 
 int FeatureHubProvider::Core::AddConnectionEventListener(
@@ -796,7 +793,9 @@ void FeatureHubProvider::Core::CloseSession(Session& session) {
   session.repository->impl().Close();
   if (session.transport != nullptr) session.transport->Close();
   CloseStores(session);
-  session.repository->impl().WaitForListeners();
+  const Clock::time_point deadline = Clock::now() + internal::kListenerPatience;
+  dispatcher_.WaitForOwnThread(deadline);
+  session.repository->impl().WaitForListeners(deadline);
 }
 
 bool FeatureHubProvider::Core::HoldContext(Session& session,

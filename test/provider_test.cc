@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <utility>
 
+#include "src/dispatcher.h"
 #include "test/provider_util.h"
 
 namespace featurehub::testing {
@@ -1428,6 +1429,26 @@ TEST(Provider, ShuttingDownWaitsForAListener) {
   }
 }
 
+// So does a thread that has itself called listeners before.
+TEST(Provider, ShuttingDownWaitsForAListenerWhoseThreadIsStarting) {
+  for (int i = 0; i < 200; ++i) {
+    const auto dispatcher = std::make_shared<internal::Dispatcher>();
+    dispatcher->Post([] {});
+    dispatcher->Drain();
+    std::atomic<bool> told{false};
+    internal::WorkerThread worker;
+    worker.Start([&] {
+      dispatcher->Post([&] { told = true; });
+      dispatcher->DrainApplications(dispatcher, nullptr);
+    });
+    worker.Stop();
+    dispatcher->WaitForOwnThread(std::chrono::steady_clock::now() + 5s);
+    const bool was_told = told;
+    EXPECT_TRUE(Eventually([&] { return told.load(); }));
+    ASSERT_TRUE(was_told) << i;
+  }
+}
+
 // A connection that is told of a change as it starts, before it can be told of
 // another: listeners are told once it can.
 TEST(Provider, AListenerToldAsTheConnectionStarts) {
@@ -1483,7 +1504,14 @@ TEST(Provider, AConnectionThatIsMadeTooLate) {
     Custom(int n, std::shared_ptr<FeatureRepository> r, std::atomic<int>* c)
         : number(n), repository(std::move(r)), closed(c) {}
     void Start() override {
-      if (number == 1) return repository->NotifyFailure("rejected"), void();
+      if (number == 1) {
+        // What it reports is ignored: another has taken its place.
+        repository->NotifyFeatures(
+            json::array({Feature("1", "kwong", 9, "STRING", "too late")}));
+        repository->MarkEnvironmentStale();
+        repository->NotifyFailure("rejected");
+        return;
+      }
       repository->NotifyFeatures(
           json::array({Feature("1", "kwong", 1, "STRING", "pastry")}));
     }
@@ -1964,6 +1992,194 @@ TEST(Provider, AskingAgainWhenOnlyAStoreHasAnswered) {
   EXPECT_TRUE(Eventually(
       [&] { return Read(*provider, "kwong", Eating("char-siu")) == "pastry"; }));
   EXPECT_EQ(server.request_count(), 2);
+}
+
+// Conformance transport-context-again: only the connection in use counts, and
+// an empty set is an answer.
+TEST(Provider, AskingAgainAfterAReplacement) {
+  struct Store : FeatureStore {
+    absl::Status Attach(const FeatureStoreTarget& target) override {
+      target.repository->NotifyFeatures(
+          json::array({Feature("1", "kwong", 0, "STRING", "stored")}),
+          FeatureSource::kStore);
+      return absl::OkStatus();
+    }
+  };
+  TestServer server([](const Request&, int n, TestServer::Reply& r) {
+    if (n == 1) return r.Send(200, Body(json::array()));
+    n == 2 ? r.Send(503) : r.Send(200, Body(json::array()));
+  });
+  ProviderOptions options = PollingOptions(server, 0ms, kServerKey);
+  options.stores = {std::make_shared<Store>()};
+  const auto provider = Make(options);
+  const auto same_again = [&] {
+    EXPECT_TRUE(provider->SetContext(Eating("char-siu")).ok());
+    std::this_thread::sleep_for(100ms);
+    return server.request_count();
+  };
+  ASSERT_TRUE(provider->Init(Eating("char-siu")).ok());
+  ASSERT_TRUE(Eventually([&] {
+    return Read(*provider, "kwong", Eating("char-siu")) == "always wonder";
+  }));
+  EXPECT_EQ(same_again(), 1);
+  ASSERT_TRUE(provider->Shutdown().ok());
+  ASSERT_TRUE(provider->Init(Eating("char-siu")).ok());
+  ASSERT_TRUE(Eventually([&] { return server.request_count() == 2; }));
+  std::this_thread::sleep_for(100ms);
+  EXPECT_EQ(Read(*provider, "kwong", Eating("char-siu")), "stored");
+  EXPECT_EQ(same_again(), 3);
+  EXPECT_EQ(Read(*provider, "kwong", Eating("char-siu")), "always wonder");
+  EXPECT_EQ(same_again(), 3);
+}
+
+// Conformance listeners-still-true: a provider hears that its connection has
+// failed, and says so, while an application's own listener is blocked.
+TEST(Provider, HearsOfChangesWhileAListenerIsBlocked) {
+  FakeSource source;
+  source.on_start = [](FakeSource& s) {
+    s.repository->NotifyFeatures(
+        json::array({Feature("1", "kwong", 1, "STRING", "pastry")}));
+  };
+  std::atomic<bool> blocked{false};
+  std::atomic<bool> release{false};
+  ProviderOptions options = FakeOptions(source);
+  const auto make = options.transport_factory;
+  options.transport_factory = [&](const TransportTarget& target) {
+    target.repository->AddFeaturesChangedListener([&](const auto&) {
+      blocked = true;
+      EXPECT_TRUE(Eventually([&] { return release.load(); }));
+    });
+    return make(target);
+  };
+  const auto provider = Make(options);
+  EventLog log(*provider);
+  std::atomic<int> failures{0};
+  provider->AddConnectionEventListener([&](ConnectionEvent) { ++failures; });
+  ASSERT_TRUE(provider->Init(User("ling")).ok());
+  std::thread update([&] {
+    source.repository->NotifyFeature(
+        Feature("1", "kwong", 2, "STRING", "char-siu"));
+  });
+  ASSERT_TRUE(Eventually([&] { return blocked.load(); }));
+  std::thread failure([&] { source.repository->NotifyFailure("rejected"); });
+  const auto start = std::chrono::steady_clock::now();
+  EXPECT_THAT(log.AtLeast(3), ElementsAre("READY", "CHANGED kwong", "STALE"));
+  EXPECT_LT(std::chrono::steady_clock::now() - start, 1s);
+  EXPECT_EQ(failures, 1);
+  release = true;
+  update.join();
+  failure.join();
+}
+
+// The same for one that was not ready in time, which then closes its stores.
+TEST(Provider, FailsForGoodWhileAListenerIsBlocked) {
+  for (const bool on_the_provider : {false, true}) {
+    SCOPED_TRACE(on_the_provider);
+    struct Store : FeatureStore {
+      absl::Status Attach(const FeatureStoreTarget&) override {
+        return absl::OkStatus();
+      }
+      void Close() override { closed = true; }
+      std::atomic<bool> closed{false};
+    };
+    FakeSource source;
+    const auto store = std::make_shared<Store>();
+    std::atomic<bool> blocked{false};
+    std::atomic<bool> release{false};
+    ProviderOptions options = FakeOptions(source);
+    const auto block = [&](ConnectionEvent) {
+      blocked = true;
+      EXPECT_TRUE(Eventually([&] { return release.load(); }));
+    };
+    options.wait_for_ready = 10ms;
+    options.stores = {store};
+    const auto make = options.transport_factory;
+    options.transport_factory = [&](const TransportTarget& target) {
+      if (!on_the_provider) target.repository->AddConnectionEventListener(block);
+      return make(target);
+    };
+    const auto provider = Make(options);
+    EventLog log(*provider);
+    if (on_the_provider) provider->AddConnectionEventListener(block);
+    EXPECT_FALSE(provider->Init(User("ling")).ok());
+    std::thread stale([&] { source.repository->MarkEnvironmentStale(); });
+    ASSERT_TRUE(Eventually([&] { return blocked.load(); }));
+    std::thread failure([&] { source.repository->NotifyFailure("rejected"); });
+    EXPECT_TRUE(Eventually([&] { return store->closed.load(); }));
+    if (!on_the_provider) {
+      EXPECT_THAT(log.AtLeast(2),
+                  ElementsAre("ERROR GENERAL", "ERROR PROVIDER_FATAL"));
+    }
+    EXPECT_FALSE(release);
+    release = true;
+    stale.join();
+    failure.join();
+  }
+}
+
+// Putting off telling one provider's listeners does not put off another's.
+TEST(Provider, AnotherProvidersListenersAreToldMeanwhile) {
+  FakeSource other_source;
+  other_source.on_start = [](FakeSource& s) {
+    s.repository->NotifyFeatures(json::array());
+  };
+  const auto other = Make(FakeOptions(other_source));
+  EventLog log(*other);
+  ASSERT_TRUE(other->Init(User("ling")).ok());
+  FakeSource source;
+  bool told = false;
+  source.on_start = [&](FakeSource& s) {
+    other_source.repository->NotifyFailure("rejected");
+    told = other_source.repository->connection_failed() &&
+           log.events().size() == 2;
+    s.repository->NotifyFeatures(json::array());
+  };
+  const auto provider = Make(FakeOptions(source));
+  ASSERT_TRUE(provider->Init(User("ling")).ok());
+  EXPECT_TRUE(told);
+}
+
+// A listener that replaces the connection several times leaves the newest open.
+TEST(Provider, ReplacedSeveralTimesFromAListener) {
+  struct Custom : Transport {
+    Custom(int n, std::shared_ptr<FeatureRepository> r, std::set<int>* o)
+        : number(n), repository(std::move(r)), open(o) {
+      open->insert(number);
+    }
+    void Start() override {
+      repository->NotifyFeatures(json::array(
+          {Feature("1", "kwong", 1, "STRING", std::to_string(number))}));
+      if (number < 4) repository->NotifyFailure("rejected");
+    }
+    void Close() override { open->erase(number); }
+    const int number;
+    std::shared_ptr<FeatureRepository> repository;
+    std::set<int>* open;
+  };
+  for (const int at_once : {1, 3}) {
+    SCOPED_TRACE(at_once);
+    int made = 0;
+    std::set<int> open;
+    ProviderOptions options;
+    options.log = [](LogLevel, std::string_view) {};
+    options.transport_factory = [&](const TransportTarget& target) {
+      return std::make_unique<Custom>(++made, target.repository, &open);
+    };
+    const auto provider = Make(options);
+    provider->AddConnectionEventListener([&](ConnectionEvent) {
+      for (int i = 0; i < at_once && made < 4; ++i) {
+        EXPECT_TRUE(provider->Shutdown().ok());
+        EXPECT_TRUE(provider->Init(User("ling")).ok());
+      }
+    });
+    (void)provider->Init(User("ling"));
+    EXPECT_EQ(made, 4);
+    EXPECT_EQ(open, std::set<int>{4});
+    EXPECT_FALSE(provider->connection_failed());
+    EXPECT_EQ(Read(*provider, "kwong", User("ling")), "4");
+    ASSERT_TRUE(provider->Shutdown().ok());
+    EXPECT_TRUE(open.empty());
+  }
 }
 
 // A store's features are for every context.

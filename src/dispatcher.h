@@ -6,9 +6,13 @@
 #include <deque>
 #include <functional>
 #include <map>
+#include <memory>
 #include <mutex>
+#include <system_error>
 #include <thread>
 #include <utility>
+
+#include "src/thread_util.h"
 
 namespace featurehub::internal {
 
@@ -40,13 +44,42 @@ class Dispatcher {
     return !callbacks_.empty() && !draining_;
   }
 
+  bool IsDeferred() {
+    const std::lock_guard<std::mutex> lock(mutex_);
+    return deferring_.count(std::this_thread::get_id()) > 0;
+  }
+
   // on_error is called for a callback that throws; the others still run.
   void Drain(const std::function<void()>& on_error = nullptr) {
     if (Claim(false)) Run(on_error);
   }
 
-  // The same in two steps, for a thread made for it: Claim says whether there
-  // is anything to do, and Run then has to be called.
+  // The same for an application's callbacks. They are not called on a thread
+  // that brings features, which would then bring none: they are given one of
+  // their own. `owner` keeps this for as long as that runs.
+  void DrainApplications(std::shared_ptr<void> owner,
+                         std::function<void()> on_error) {
+    if (!WorkerThread::IsCurrent()) return Drain(on_error);
+    if (!Claim(true)) return;
+    const auto run = [this, owner = std::move(owner),
+                      on_error = std::move(on_error)] { Run(on_error); };
+    try {
+      std::thread(run).detach();
+    } catch (const std::system_error&) {  // there can be no more threads
+      run();
+    }
+  }
+
+  // Waits for a thread made for the callbacks to finish them, though not for
+  // long, as one may be waiting for the caller, or be the caller.
+  void WaitForOwnThread(std::chrono::steady_clock::time_point deadline) {
+    std::unique_lock<std::mutex> lock(mutex_);
+    if (own_thread_ && runner_ == std::this_thread::get_id()) return;
+    idle_.wait_until(lock, deadline, [this] { return !own_thread_; });
+  }
+
+ private:
+  // Whether there is anything to do. If so, Run has to be called.
   bool Claim(bool own_thread) {
     const std::lock_guard<std::mutex> lock(mutex_);
     if (draining_ || callbacks_.empty() ||
@@ -55,6 +88,7 @@ class Dispatcher {
     }
     draining_ = true;
     own_thread_ = own_thread;
+    runner_ = {};  // the last one's, until Run says which it is
     return true;
   }
   void Run(const std::function<void()>& on_error) {
@@ -76,15 +110,6 @@ class Dispatcher {
     idle_.notify_all();
   }
 
-  // Waits for a thread made for the callbacks to finish them, though not for
-  // long, as one may be waiting for the caller, or be the caller.
-  void WaitForOwnThread(std::chrono::milliseconds patience) {
-    std::unique_lock<std::mutex> lock(mutex_);
-    if (own_thread_ && runner_ == std::this_thread::get_id()) return;
-    idle_.wait_for(lock, patience, [this] { return !own_thread_; });
-  }
-
- private:
   std::mutex mutex_;
   std::deque<std::function<void()>> callbacks_;
   std::condition_variable idle_;

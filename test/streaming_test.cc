@@ -205,7 +205,7 @@ TEST(Streaming, ShortConnectionsBackOffAndStop) {
   EXPECT_GE(r[2].at - r[1].at, 195ms);
   EXPECT_GE(r[3].at - r[2].at, 395ms);
   EXPECT_EQ(warnings, 1);
-  EXPECT_EQ(log.events().back(), "STALE");
+  EXPECT_TRUE(Eventually([&] { return log.events().back() == "STALE"; }));
   EXPECT_EQ(Read(*provider, "kwong", User("orm")), "pastry");
 }
 

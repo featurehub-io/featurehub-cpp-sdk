@@ -63,6 +63,20 @@ class FeatureRepository::Impl
   std::vector<std::pair<std::string, int64_t>> IdsAndVersions() const;
 
   void SetLog(LogHandler log);
+
+  // The provider's own listeners, set before anything can change. An
+  // application's listener that is blocked does not hold them up. They must
+  // not call the application's: `drain` is called after them, to do that.
+  struct ProviderListeners {
+    ReadinessListener readiness;
+    ConnectionEventListener connection;
+    FeaturesChangedListener features;
+    std::function<void()> drain;
+  };
+  void SetProviderListeners(ProviderListeners listeners) {
+    provider_ = std::move(listeners);
+  }
+
   void Log(LogLevel level, std::string_view message) const;
 
   // Replaces the context features are fetched for. Ready becomes Stale until
@@ -80,8 +94,8 @@ class FeatureRepository::Impl
   // Ends every wait for good.
   void Close();
   // Once nothing brings features any more.
-  void WaitForListeners() {
-    dispatcher_.WaitForOwnThread(internal::kListenerPatience);
+  void WaitForListeners(Clock::time_point deadline) {
+    dispatcher_.WaitForOwnThread(deadline);
   }
 
   // How many of the source's polls have failed, and how many had when whoever
@@ -110,22 +124,30 @@ class FeatureRepository::Impl
   class Deferral {
    public:
     explicit Deferral(Impl& repository) : repository_(repository) {
-      repository_.dispatcher_.Defer();
+      Defer();
     }
-    ~Deferral() {
-      repository_.dispatcher_.EndDefer();
-      repository_.Drain();
-    }
+    ~Deferral() { EndDefer(); }
     Deferral(const Deferral&) = delete;
     Deferral& operator=(const Deferral&) = delete;
-    bool HasWaiting() const { return repository_.dispatcher_.HasWaiting(); }
+    bool HasWaiting() const {
+      return repository_.provider_dispatcher_.HasWaiting() ||
+             repository_.dispatcher_.HasWaiting();
+    }
     void Tell() {
-      repository_.dispatcher_.EndDefer();
-      repository_.Drain();
-      repository_.dispatcher_.Defer();
+      EndDefer();
+      Defer();
     }
 
    private:
+    void Defer() {
+      repository_.provider_dispatcher_.Defer();
+      repository_.dispatcher_.Defer();
+    }
+    void EndDefer() {
+      repository_.provider_dispatcher_.EndDefer();
+      repository_.dispatcher_.EndDefer();
+      repository_.Drain();
+    }
     Impl& repository_;
   };
 
@@ -163,8 +185,7 @@ class FeatureRepository::Impl
   void PostConnectionEvent(ConnectionEvent event);
   void PostFeaturesChanged(std::vector<std::string> keys);
 
-  // Tells listeners what has been posted. Not on a thread that brings
-  // features, which would then bring none: they are given one of their own.
+  // Tells listeners what has been posted: the provider's own first.
   void Drain();
 
   mutable std::mutex mutex_;
@@ -193,7 +214,9 @@ class FeatureRepository::Impl
   internal::Listeners<FeaturesChangedListener> features_listeners_;
   internal::Listeners<RawUpdateListener> raw_listeners_;
   uint64_t updates_ = 0;  // how many FeatureHub has sent
-  internal::Dispatcher dispatcher_;
+  ProviderListeners provider_;
+  internal::Dispatcher provider_dispatcher_;  // for those
+  internal::Dispatcher dispatcher_;           // for the application's
   LogHandler log_;
 };
 

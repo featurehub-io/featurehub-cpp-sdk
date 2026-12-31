@@ -190,7 +190,8 @@ TEST_F(RedisStoreTest, ReadOnlyLate) {
   Store(json::array({Feature("1", "kwong", 1, "STRING", "pastry")}));
   EXPECT_TRUE(Eventually([&] { return provider->IsReady(); }));
   EXPECT_EQ(Read(*provider, "kwong", User("ling")), "pastry");
-  EXPECT_EQ(log.events(), (std::vector<std::string>{"ERROR GENERAL", "READY"}));
+  EXPECT_EQ(log.AtLeast(2),
+            (std::vector<std::string>{"ERROR GENERAL", "READY"}));
 }
 
 TEST_F(RedisStoreTest, ReconnectsWithTheHook) {

@@ -260,7 +260,8 @@ its features arrive. Read your flags again then: any of them may have changed,
 without a `kConfigurationChanged`.
 
 A listener can read flags, call `SetContext`, or shut the provider down and register
-it again, itself or by waiting for another thread. The other listeners wait for it.
+it again, itself or by waiting for another thread. Your other listeners wait for it,
+but the provider still follows its connection.
 Shutting down waits up to a second for a listener that is still running.
 
 A `log` handler must not wait for another thread that uses the provider: the SDK can
