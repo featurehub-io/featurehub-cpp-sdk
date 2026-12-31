@@ -131,7 +131,9 @@ out on the same provider.
 The user's own attributes can change, such as when they upgrade their plan. Call
 `SetContext` with the new ones, which fetches the features again and waits for
 them. It also asks again after a failure. Reading a flag with the new attributes
-fetches and waits for them too.
+fetches and waits for them too. All this is for a server-evaluated key: with a
+client-evaluated one, each flag is evaluated for the context it is read with, and
+`SetContext` does nothing.
 
 ## Streaming or polling
 
@@ -150,7 +152,9 @@ options.poll_interval = std::chrono::seconds(30);
 
 An interval is at least 5 seconds, or 0 to fetch once and never again. FeatureHub
 can ask for a different interval, which then applies. With 0, a request that fails
-is not made again, so initialisation fails at once; `SetContext` makes a new one.
+is not made again, so initialisation fails at once. Initialising the provider again
+makes a new one. So does `SetContext`, but only with a server-evaluated key: with a
+client-evaluated one it does nothing.
 
 If your process forks, create and register the provider in the child, after the
 fork. Its connection, polling and stores run on threads, which a child process

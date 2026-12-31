@@ -390,6 +390,28 @@ TEST_F(RepositoryTest, AVersionThatIsNotANumber) {
   }
 }
 
+// A store renames one feature, and has an old copy of another under the key that
+// leaves free.
+TEST_F(RepositoryTest, AStoresRenameWithAnOldCopyUnderTheOldKey) {
+  for (const int old_version : {1, 3}) {
+    SCOPED_TRACE(old_version);
+    FeatureRepository repository;
+    repository.NotifyFeatures(
+        json::array({Feature("1", "kwong", 1, "STRING", "pastry"),
+                     Feature("2", "tofu", 5, "STRING", "char-siu")}));
+    repository.NotifyFeatures(
+        json::array({Feature("1", "kwong-pastry", 2, "STRING", "juad"),
+                     Feature("2", "kwong", old_version, "STRING", "uni")}),
+        FeatureSource::kStore);
+    const auto read = [&repository](const char* key) {
+      return repository.impl().Evaluate(key, {}, {});
+    };
+    EXPECT_EQ(read("kwong-pastry").value, "juad");
+    EXPECT_EQ(read("tofu").value, "char-siu");
+    EXPECT_EQ(read("kwong").feature, nullptr);
+  }
+}
+
 TEST_F(RepositoryTest, RenamedToAKeyInUse) {
   const json held = json::array({Feature("1", "old", 1, "STRING", "uni"),
                                  Feature("2", "new", 5, "STRING", "chago")});
