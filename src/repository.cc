@@ -2,6 +2,8 @@
 
 #include <algorithm>
 #include <set>
+#include <system_error>
+#include <thread>
 #include <utility>
 
 #include "absl/strings/str_cat.h"
@@ -77,8 +79,19 @@ void FeatureRepository::Impl::Log(LogLevel level,
 }
 
 void FeatureRepository::Impl::Drain() {
-  dispatcher_.Drain(
-      [this] { Log(LogLevel::kError, "a feature listener threw an exception"); });
+  const auto on_error = [this] {
+    Log(LogLevel::kError, "a feature listener threw an exception");
+  };
+  if (!internal::WorkerThread::IsCurrent()) return dispatcher_.Drain(on_error);
+  if (!dispatcher_.Claim(true)) return;
+  const auto run = [self = shared_from_this(), on_error] {
+    self->dispatcher_.Run(on_error);
+  };
+  try {
+    std::thread(run).detach();
+  } catch (const std::system_error&) {  // there can be no more threads
+    run();
+  }
 }
 
 void FeatureRepository::Impl::SetReadiness(Readiness readiness) {
@@ -235,7 +248,7 @@ Evaluation FeatureRepository::Impl::Evaluate(
   return result;
 }
 
-FeatureRepository::FeatureRepository() : impl_(std::make_unique<Impl>()) {}
+FeatureRepository::FeatureRepository() : impl_(std::make_shared<Impl>()) {}
 FeatureRepository::~FeatureRepository() = default;
 
 NotifyResult FeatureRepository::NotifyFeatures(

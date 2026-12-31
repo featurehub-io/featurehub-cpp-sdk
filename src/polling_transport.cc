@@ -93,19 +93,8 @@ class PollingTransport::Worker {
  private:
   enum class Outcome { kDone, kFailed, kSuperseded, kStopped };
 
-  // Makes a request with the lock released. It has finished before listeners
-  // are told what it brought: one may read a flag, which waits for it.
+  // Makes a request with the lock released.
   void Request(std::unique_lock<std::mutex>& lock) {
-    {
-      const FeatureRepository::Impl::Deferral deferral(
-          target_.repository->impl());
-      MakeRequest(lock);
-      lock.unlock();
-    }
-    lock.lock();
-  }
-
-  void MakeRequest(std::unique_lock<std::mutex>& lock) {
     const SourceContext context = target_.repository->CurrentContext();
     in_flight_ = true;
     in_flight_generation_ = context.generation;

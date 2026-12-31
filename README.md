@@ -259,8 +259,12 @@ If the provider is shut down and registered again, `kReady` is given again once
 its features arrive. Read your flags again then: any of them may have changed,
 without a `kConfigurationChanged`.
 
-Listeners run on the provider's threads, so should not block for long: no other
-features arrive meanwhile.
+A listener can read flags, call `SetContext`, or shut the provider down and register
+it again, itself or by waiting for another thread. The other listeners wait for it.
+Shutting down waits up to a second for a listener that is still running.
+
+A `log` handler must not wait for another thread that uses the provider: the SDK can
+hold a lock when it logs.
 
 ## Overriding values
 

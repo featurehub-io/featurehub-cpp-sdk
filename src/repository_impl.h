@@ -19,6 +19,7 @@
 #include "featurehub/logger.h"
 #include "featurehub/repository.h"
 #include "src/strategies.h"
+#include "src/thread_util.h"
 
 namespace featurehub {
 
@@ -38,7 +39,8 @@ struct RawUpdate {
   uint64_t number;
 };
 
-class FeatureRepository::Impl {
+class FeatureRepository::Impl
+    : public std::enable_shared_from_this<FeatureRepository::Impl> {
  public:
   using Clock = std::chrono::steady_clock;
   using RawUpdateListener = std::function<void(const RawUpdate&)>;
@@ -77,6 +79,10 @@ class FeatureRepository::Impl {
   bool WaitForFeatures(Clock::time_point deadline);
   // Ends every wait for good.
   void Close();
+  // Once nothing brings features any more.
+  void WaitForListeners() {
+    dispatcher_.WaitForOwnThread(internal::kListenerPatience);
+  }
 
   // How many of the source's polls have failed, and how many had when whoever
   // is asking for the current context began to. One that failed since then is
@@ -157,6 +163,8 @@ class FeatureRepository::Impl {
   void PostConnectionEvent(ConnectionEvent event);
   void PostFeaturesChanged(std::vector<std::string> keys);
 
+  // Tells listeners what has been posted. Not on a thread that brings
+  // features, which would then bring none: they are given one of their own.
   void Drain();
 
   mutable std::mutex mutex_;

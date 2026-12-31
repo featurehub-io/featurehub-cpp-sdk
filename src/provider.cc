@@ -505,8 +505,9 @@ FeatureHubProvider::Core::StartSession(const Attributes& context,
       absl::StrContains(config_.options.api_key, '*');
   store_target.read_only = config_.options.read_only;
   store_target.log = config_.options.log;
-  std::optional<FeatureRepository::Impl::Deferral> deferral(
-      std::in_place, repository.impl());
+  // Listeners are told what the stores and the connection bring as they start
+  // once the connection can be asked for more.
+  const FeatureRepository::Impl::Deferral deferral(repository.impl());
   std::unique_lock<std::timed_mutex> attaching = LockStores();
   last_to_attach_ = session->number;
   for (const auto& store : config_.options.stores) {
@@ -537,7 +538,6 @@ FeatureHubProvider::Core::StartSession(const Attributes& context,
   }
   if (IsClosed(*session)) CloseOwnStores(*session);  // meanwhile
   if (attaching.owns_lock()) attaching.unlock();
-  deferral.reset();  // listeners are told what the stores brought
   if (!config_.has_source || IsClosed(*session)) return session;
 
   TransportTarget target = config_.target;
@@ -796,6 +796,7 @@ void FeatureHubProvider::Core::CloseSession(Session& session) {
   session.repository->impl().Close();
   if (session.transport != nullptr) session.transport->Close();
   CloseStores(session);
+  session.repository->impl().WaitForListeners();
 }
 
 bool FeatureHubProvider::Core::HoldContext(Session& session,

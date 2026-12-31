@@ -1339,6 +1339,186 @@ TEST(Provider, AListenerThatWaitsForAnotherThreadsRead) {
   ASSERT_TRUE(provider->Shutdown().ok());
 }
 
+// Conformance listeners-still-true: what a listener does that needs the
+// connection does not wait for the listener itself, however long it takes.
+TEST(Provider, AListenerThatNeedsTheConnection) {
+  for (const ConnectMode mode :
+       {ConnectMode::kPassivePolling, ConnectMode::kActivePolling,
+        ConnectMode::kStreaming}) {
+    for (const bool on_another_thread : {false, true}) {
+      SCOPED_TRACE(static_cast<int>(mode));
+      SCOPED_TRACE(on_another_thread);
+      const bool streaming = mode == ConnectMode::kStreaming;
+      std::atomic<int> version{1};
+      TestServer server([&](const Request& request, int, TestServer::Reply& r) {
+        const std::string context = request.Header("x-featurehub");
+        const auto features = [&] {
+          return json::array(
+              {Feature("1", "who", version, "STRING", context)});
+        };
+        if (!streaming) return r.Send(200, Body(features()));
+        r.Stream();
+        r.Event("features", features().dump());
+        for (int i = 0; i < 400 && version == 1; ++i) {
+          std::this_thread::sleep_for(5ms);
+        }
+        r.Event("features", features().dump());
+        r.Hang();
+      });
+      ProviderOptions options = streaming
+                                    ? OptionsFor(server, kServerKey)
+                                    : PollingOptions(server, 20ms, kServerKey, mode);
+      options.wait_for_ready = 4s;
+      const auto provider = Make(options);
+      std::atomic<int> told{0};
+      std::atomic<bool> done{false};
+      const auto use_it = [&] {
+        std::this_thread::sleep_for(50ms);  // the interval has passed
+        EXPECT_EQ(Read(*provider, "who", Eating("tofu")), SnackHeader("tofu"));
+        EXPECT_TRUE(provider->SetContext(Eating("pastry")).ok());
+        EXPECT_EQ(Read(*provider, "who", Eating("pastry")),
+                  SnackHeader("pastry"));
+      };
+      provider->AddEventListener([&](const ProviderEvent& event) {
+        if (event.type != ProviderEventType::kConfigurationChanged) return;
+        if (told++ > 0) return;
+        const auto start = std::chrono::steady_clock::now();
+        on_another_thread ? std::thread(use_it).join() : use_it();
+        EXPECT_LT(std::chrono::steady_clock::now() - start, 1s);
+        done = true;
+      });
+      ASSERT_TRUE(provider->Init(Eating("tofu")).ok());
+      version = 2;
+      EXPECT_TRUE(Eventually([&] {
+        if (told == 0) Read(*provider, "who", Eating("tofu"));
+        return done.load();
+      }));
+      ASSERT_TRUE(provider->Shutdown().ok());
+    }
+  }
+}
+
+// Shutting down waits for a listener, but not for one that waits for it.
+TEST(Provider, ShuttingDownWaitsForAListener) {
+  for (const auto takes : {200ms, 3000ms}) {
+    TestServer server([](const Request&, int n, TestServer::Reply& r) {
+      r.Send(200, Body(json::array({Feature("1", "kwong", n, "NUMBER", n)})));
+    });
+    const auto provider = Make(PollingOptions(server, 20ms));
+    const auto told = std::make_shared<std::atomic<int>>(0);
+    const auto finished = std::make_shared<std::atomic<int>>(0);
+    provider->AddEventListener([told, finished, takes](const ProviderEvent& e) {
+      if (e.type != ProviderEventType::kConfigurationChanged) return;
+      ++*told;
+      std::this_thread::sleep_for(takes);
+      ++*finished;
+    });
+    ASSERT_TRUE(provider->Init(User("ling")).ok());
+    ASSERT_TRUE(Eventually([&] { return *told > 0; }));
+    const auto start = std::chrono::steady_clock::now();
+    ASSERT_TRUE(provider->Shutdown().ok());
+    if (takes < 1s) {
+      EXPECT_EQ(*finished, *told);
+    } else {
+      EXPECT_LT(std::chrono::steady_clock::now() - start, 2500ms);
+    }
+    const int count = *told;
+    std::this_thread::sleep_for(100ms);
+    if (takes < 1s) EXPECT_EQ(*told, count);
+  }
+}
+
+// A connection that is told of a change as it starts, before it can be told of
+// another: listeners are told once it can.
+TEST(Provider, AListenerToldAsTheConnectionStarts) {
+  struct Custom : Transport {
+    explicit Custom(std::shared_ptr<FeatureRepository> r)
+        : repository(std::move(r)) {}
+    void Start() override {
+      Send();
+      Send();
+    }
+    void ContextChanged() override { Send(); }
+    void Close() override {}
+    void Send() {
+      const SourceContext context = repository->CurrentContext();
+      repository->NotifyFeatures(
+          json::array({Feature("1", "who", ++sent, "STRING", context.header)}),
+          FeatureSource::kFeatureHub, context.generation);
+    }
+    std::shared_ptr<FeatureRepository> repository;
+    int sent = 0;
+  };
+  FeatureHubProvider* provider = nullptr;
+  ProviderOptions options;
+  options.send_context = true;
+  options.wait_for_ready = 3s;
+  options.log = [](LogLevel, std::string_view) {};
+  int told = 0;
+  options.transport_factory = [&](const TransportTarget& target) {
+    target.repository->AddFeaturesChangedListener([&](const auto&) {
+      if (told++ > 0) return;
+      std::thread([&] {
+        EXPECT_EQ(Read(*provider, "who", Eating("pastry")),
+                  SnackHeader("pastry"));
+        EXPECT_TRUE(provider->SetContext(Eating("pastry")).ok());
+      }).join();
+    });
+    return std::make_unique<Custom>(target.repository);
+  };
+  const auto owner = Make(options);
+  provider = owner.get();
+  const auto start = std::chrono::steady_clock::now();
+  EXPECT_TRUE(owner->Init(Eating("tofu")).ok());
+  EXPECT_LT(std::chrono::steady_clock::now() - start, 1s);
+  EXPECT_GE(told, 1);
+  EXPECT_EQ(Read(*owner, "who", Eating("pastry")), SnackHeader("pastry"));
+  ASSERT_TRUE(owner->Shutdown().ok());
+}
+
+// Conformance listeners-still-true: one that finishes being made after another
+// thread has replaced it is closed, and changes nothing.
+TEST(Provider, AConnectionThatIsMadeTooLate) {
+  struct Custom : Transport {
+    Custom(int n, std::shared_ptr<FeatureRepository> r, std::atomic<int>* c)
+        : number(n), repository(std::move(r)), closed(c) {}
+    void Start() override {
+      if (number == 1) return repository->NotifyFailure("rejected"), void();
+      repository->NotifyFeatures(
+          json::array({Feature("1", "kwong", 1, "STRING", "pastry")}));
+    }
+    void Close() override { *closed = number; }
+    const int number;
+    std::shared_ptr<FeatureRepository> repository;
+    std::atomic<int>* closed;
+  };
+  std::atomic<int> made{0};
+  std::atomic<int> closed{0};
+  std::atomic<bool> replaced{false};
+  ProviderOptions options;
+  options.wait_for_ready = 5s;
+  options.log = [](LogLevel, std::string_view) {};
+  options.transport_factory = [&](const TransportTarget& target) {
+    const int number = ++made;
+    if (number == 1) EXPECT_TRUE(Eventually([&] { return replaced.load(); }));
+    return std::make_unique<Custom>(number, target.repository, &closed);
+  };
+  const auto provider = Make(options);
+  EventLog log(*provider);
+  std::thread late([&] { EXPECT_FALSE(provider->Init(User("ling")).ok()); });
+  ASSERT_TRUE(Eventually([&] { return made == 1; }));
+  ASSERT_TRUE(provider->Shutdown().ok());
+  EXPECT_TRUE(provider->Init(User("ling")).ok());
+  replaced = true;
+  late.join();
+  EXPECT_EQ(closed, 1);
+  EXPECT_FALSE(provider->connection_failed());
+  EXPECT_EQ(Read(*provider, "kwong", User("ling")), "pastry");
+  EXPECT_EQ(log.events(), std::vector<std::string>{"READY"});
+  ASSERT_TRUE(provider->Shutdown().ok());
+  EXPECT_EQ(closed, 2);
+}
+
 // Conformance transport-context-again, with a store: its features are used
 // while an application's own connection is asked again, until that answers.
 TEST(Provider, AConnectionIsAskedAgainWhileAStoreHasAnswered) {

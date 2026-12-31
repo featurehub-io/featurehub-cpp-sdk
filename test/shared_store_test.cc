@@ -146,6 +146,11 @@ class SharedStoreTest : public ::testing::Test {
       repository->AddFeaturesChangedListener([this](const auto&) { ++changes; });
       if (attach) EXPECT_TRUE(store.Attach(target).ok());
     }
+    // As a provider does when it is shut down: the listeners use this.
+    ~Process() {
+      store.Close();
+      repository->impl().WaitForListeners();
+    }
     std::set<std::string> Held() {
       std::set<std::string> held;
       for (const auto& [id, version] : repository->impl().IdsAndVersions()) {
@@ -311,6 +316,7 @@ TEST_F(SharedStoreTest, ARefreshLoadsWhatOthersWrite) {
   server_.Set({"ling:2", "orm:1"});
   ASSERT_TRUE(Eventually([&] { return process.Held() == Set{"ling:2", "orm:1"}; }));
   Settle();
+  EXPECT_TRUE(Eventually([&] { return process.changes > 0; }));
   EXPECT_EQ(process.changes, 1);  // told once
 }
 
@@ -1132,6 +1138,7 @@ TEST_F(SharedStoreTest, ReadOnlyFollowsTheStoreAndNeverWrites) {
   // The only source, so it wins whatever the versions.
   server_.Set({"ling:3", "tofu:1"});
   EXPECT_TRUE(Eventually([&] { return process.Held() == Set{"ling:3", "tofu:1"}; }));
+  EXPECT_TRUE(Eventually([&] { return process.changes > 0; }));
   EXPECT_EQ(process.changes, 1);
 
   // A failing, empty or unreadable store changes nothing.

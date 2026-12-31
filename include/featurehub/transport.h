@@ -78,7 +78,9 @@ class Transport {
   // if they are older than the poll interval, and wait for them.
   virtual void RefreshIfStale(std::chrono::milliseconds /*max_wait*/) {}
 
-  // Stops, and releases connections.
+  // Stops, and releases connections. Listeners are called on the thread that
+  // notifies the repository, and one may be waiting for this: do not wait for
+  // such a thread without a limit.
   virtual void Close() = 0;
 };
 
