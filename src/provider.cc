@@ -1,5 +1,6 @@
 #include "featurehub/provider.h"
 
+#include <atomic>
 #include <cmath>
 #include <mutex>
 #include <type_traits>
@@ -242,6 +243,8 @@ class FeatureHubProvider::Core : public std::enable_shared_from_this<Core> {
     uint64_t number = 0;  // 1 for a provider's first
     std::shared_ptr<FeatureRepository> repository;
     std::unique_ptr<Transport> transport;
+    // The generation of the context it was started with.
+    uint64_t first_generation = 0;
     // Those attached, or being attached: one that refused may be another
     // provider's.
     std::mutex stores_mutex;
@@ -289,10 +292,16 @@ class FeatureHubProvider::Core : public std::enable_shared_from_this<Core> {
     const std::shared_ptr<FeatureRepository> repository_;
   };
   static void CloseSession(Session& session);
-  // Called with attaching_mutex_ held. The stores may be the next session's by
+  // Called after LockStores. The stores may be the next session's by
   // now, which attached them after this one was shut down.
   void CloseOwnStores(Session& session) const {
     if (last_to_attach_ == session.number) CloseStores(session);
+  }
+  // Not for ever: a store of the application's own may be waiting for whoever
+  // waits for this.
+  std::unique_lock<std::timed_mutex> LockStores() {
+    return std::unique_lock<std::timed_mutex>(attaching_mutex_,
+                                              internal::kListenerPatience);
   }
   static void CloseStores(Session& session) {
     std::vector<std::shared_ptr<FeatureStore>> stores;
@@ -339,6 +348,10 @@ class FeatureHubProvider::Core : public std::enable_shared_from_this<Core> {
     const std::string user = UserOf(context);
     const std::lock_guard<std::mutex> lock(mutex_);
     return user_ && *user_ != user;
+  }
+  bool IsInitialising(const Session& session) const {
+    const std::lock_guard<std::mutex> lock(mutex_);
+    return session.phase == Session::Phase::kInitialising;
   }
   bool IsClosed(const Session& session) const {
     const std::lock_guard<std::mutex> lock(mutex_);
@@ -395,10 +408,14 @@ class FeatureHubProvider::Core : public std::enable_shared_from_this<Core> {
     });
   }
 
-  // Makes `context` the source's, and waits for its features. False if they
-  // are not held by the deadline, or cannot be.
+  // Called with `lock` on the session's context_mutex, and `deferral` on its
+  // repository. Makes `context` the source's, and waits for its features.
+  // False if they are not held by the deadline, or cannot be. The lock is
+  // released while listeners are told of the change.
   bool HoldContext(Session& session, const Attributes& context,
-                   Clock::time_point deadline, bool ask_again) const;
+                   Clock::time_point deadline, bool ask_again,
+                   std::unique_lock<std::timed_mutex>& lock,
+                   FeatureRepository::Impl::Deferral& deferral) const;
 
   // The same for a context the application asks for: a request for it that
   // failed is made again.
@@ -445,10 +462,10 @@ class FeatureHubProvider::Core : public std::enable_shared_from_this<Core> {
       connection_listeners_;
   internal::Dispatcher dispatcher_;
   // Held while a session attaches its stores, or closes them without having
-  // been shut down: the next session attaches the same ones. Recursive, as a
-  // store's features can have a listener shut down and initialise again.
-  std::recursive_mutex attaching_mutex_;
-  uint64_t last_to_attach_ = 0;  // the number of the session that did
+  // been shut down: the next session attaches the same ones.
+  std::timed_mutex attaching_mutex_;
+  // The number of the session that did.
+  std::atomic<uint64_t> last_to_attach_{0};
 };
 
 absl::StatusOr<std::shared_ptr<FeatureHubProvider::Core::Session>>
@@ -459,6 +476,7 @@ FeatureHubProvider::Core::StartSession(const Attributes& context,
   FeatureRepository& repository = *session->repository;
   repository.impl().SetLog(config_.options.log);
   if (!config_.client_evaluated) repository.impl().ChangeContext(context);
+  session->first_generation = repository.CurrentContext().generation;
   {
     std::string user = UserOf(context);
     const std::lock_guard<std::mutex> lock(mutex_);
@@ -487,7 +505,9 @@ FeatureHubProvider::Core::StartSession(const Attributes& context,
       absl::StrContains(config_.options.api_key, '*');
   store_target.read_only = config_.options.read_only;
   store_target.log = config_.options.log;
-  std::unique_lock<std::recursive_mutex> attaching(attaching_mutex_);
+  std::optional<FeatureRepository::Impl::Deferral> deferral(
+      std::in_place, repository.impl());
+  std::unique_lock<std::timed_mutex> attaching = LockStores();
   last_to_attach_ = session->number;
   for (const auto& store : config_.options.stores) {
     if (IsClosed(*session)) break;
@@ -515,12 +535,10 @@ FeatureHubProvider::Core::StartSession(const Attributes& context,
                                        status.message()));
     }
   }
-  if (IsClosed(*session)) {  // while they were being attached
-    CloseOwnStores(*session);
-    return session;
-  }
-  attaching.unlock();
-  if (!config_.has_source) return session;
+  if (IsClosed(*session)) CloseOwnStores(*session);  // meanwhile
+  if (attaching.owns_lock()) attaching.unlock();
+  deferral.reset();  // listeners are told what the stores brought
+  if (!config_.has_source || IsClosed(*session)) return session;
 
   TransportTarget target = config_.target;
   target.repository = session->repository;
@@ -536,10 +554,17 @@ FeatureHubProvider::Core::StartSession(const Attributes& context,
       transport =
           std::make_unique<internal::PollingTransport>(std::move(target));
     }
-    if (transport != nullptr) transport->Start();
+    if (transport != nullptr) {
+      transport->Start();
+    } else {
+      repository.NotifyFailure("transport_factory returned no transport");
+    }
   } catch (const std::exception& e) {
     repository.NotifyFailure(
         absl::StrCat("the transport did not start: ", e.what()));
+  } catch (...) {
+    repository.NotifyFailure(
+        "the transport did not start: an unknown exception was thrown");
   }
   bool closed = false;
   {
@@ -691,7 +716,7 @@ absl::Status FeatureHubProvider::Core::FinishInit(
   }
   // After a timeout they stay: the features may still come from either side.
   if (fatal) {
-    const std::lock_guard<std::recursive_mutex> lock(attaching_mutex_);
+    const auto lock = LockStores();
     CloseOwnStores(*session);
   }
   Drain();
@@ -712,7 +737,7 @@ void FeatureHubProvider::Core::OnReadiness(
     }
   }
   if (readiness == Readiness::kFailed) {
-    const std::lock_guard<std::recursive_mutex> lock(attaching_mutex_);
+    const auto lock = LockStores();
     CloseOwnStores(*session);
   }
   Drain();
@@ -774,28 +799,46 @@ void FeatureHubProvider::Core::CloseSession(Session& session) {
 bool FeatureHubProvider::Core::HoldContext(Session& session,
                                            const Attributes& context,
                                            Clock::time_point deadline,
-                                           bool ask_again) const {
+                                           bool ask_again,
+                                           std::unique_lock<std::timed_mutex>& lock,
+                                           FeatureRepository::Impl::Deferral&
+                                               deferral) const {
   FeatureRepository::Impl& repository = session.repository->impl();
   const auto context_changed = [](Transport& transport) {
     transport.ContextChanged();
   };
   const Waiting waiting(session);
-  const bool changed = repository.ChangeContext(context);
-  if (repository.HoldsCurrentContext()) {
-    // They may be a store's, and the source's request have failed.
-    if (ask_again && !repository.stopped()) {
-      AskTransport(session, context_changed);
+  for (bool asked = false;; ask_again = false) {
+    const bool changed = repository.ChangeContext(context);
+    if (repository.HoldsCurrentContext()) {
+      // They may be a store's, and the source's request have failed.
+      if (ask_again && !repository.stopped() &&
+          !repository.HasSourceAnswered()) {
+        AskTransport(session, context_changed);
+      }
+      return true;
     }
-    return true;
+    if (repository.stopped()) return false;
+    if (changed || ask_again) {
+      AskTransport(session, context_changed);
+      asked = true;
+    } else if (!asked) {
+      // When polling passively, resolutions are what retries a failure.
+      RefreshIfStale(session, std::chrono::milliseconds(0));
+      // Init has waited for the first context's: only a change is waited for.
+      if (session.repository->readiness() == Readiness::kNotReady &&
+          session.repository->CurrentContext().generation ==
+              session.first_generation) {
+        return false;
+      }
+    }
+    if (!deferral.HasWaiting()) return repository.WaitForFeatures(deadline);
+    // Listeners are told now, rather than once the features are here. Another
+    // resolution may change the context meanwhile.
+    lock.unlock();
+    deferral.Tell();
+    if (!lock.try_lock_until(deadline)) return false;
   }
-  if (repository.stopped()) return false;
-  if (changed || ask_again) {
-    AskTransport(session, context_changed);
-  } else {
-    // When polling passively, resolutions are what retries a failure.
-    RefreshIfStale(session, std::chrono::milliseconds(0));
-  }
-  return repository.WaitForFeatures(deadline);
 }
 
 bool FeatureHubProvider::Core::AskForContext(Session& session,
@@ -803,11 +846,11 @@ bool FeatureHubProvider::Core::AskForContext(Session& session,
                                              Clock::time_point deadline) const {
   FeatureRepository::Impl& repository = session.repository->impl();
   const uint64_t failed_polls = repository.failed_polls;
-  const std::unique_lock<std::timed_mutex> lock(session.context_mutex,
-                                                deadline);
+  FeatureRepository::Impl::Deferral deferral(repository);
+  std::unique_lock<std::timed_mutex> lock(session.context_mutex, deadline);
   if (!lock.owns_lock()) return false;
   repository.failed_polls_when_asked = failed_polls;
-  return HoldContext(session, context, deadline, true);
+  return HoldContext(session, context, deadline, true, lock, deferral);
 }
 
 absl::Status FeatureHubProvider::Core::SetContext(
@@ -865,7 +908,9 @@ std::unique_ptr<ResolutionDetails<T>> FeatureHubProvider::Core::Resolve(
       return ErrorDetails(std::move(default_value), ErrorCode::kInvalidContext,
                           kAnotherUser);
     }
-    if (readiness == Readiness::kNotReady) {
+    if (readiness == Readiness::kNotReady &&
+        (config_.client_evaluated || !context.ok() ||
+         IsInitialising(*session))) {
       // When polling passively, only a resolution retries a failed request.
       RefreshIfStale(*session, std::chrono::milliseconds(0));
       return not_ready("no features have arrived yet");
@@ -877,23 +922,33 @@ std::unique_ptr<ResolutionDetails<T>> FeatureHubProvider::Core::Resolve(
 
     const Clock::time_point deadline =
         Clock::now() + config_.options.wait_for_ready;
-    std::unique_lock<std::timed_mutex> one_context;
-    if (!config_.client_evaluated) {
-      one_context =
-          std::unique_lock<std::timed_mutex>(session->context_mutex, deadline);
-      if (!one_context.owns_lock() ||
-          !HoldContext(*session, *context, deadline, false)) {
-        return not_ready("the features for this context have not arrived");
+    std::optional<Evaluation> evaluation;
+    {
+      // Listeners are told once the lock is released.
+      FeatureRepository::Impl::Deferral deferral(repository.impl());
+      std::unique_lock<std::timed_mutex> one_context;
+      bool held = true;
+      if (!config_.client_evaluated) {
+        one_context = std::unique_lock<std::timed_mutex>(session->context_mutex,
+                                                         deadline);
+        held = one_context.owns_lock() &&
+               HoldContext(*session, *context, deadline, false, one_context,
+                           deferral);
+      }
+      if (held) {
+        RefreshIfStale(
+            *session,
+            std::max(std::chrono::milliseconds(0),
+                     std::chrono::duration_cast<std::chrono::milliseconds>(
+                         deadline - Clock::now())));
+        evaluation = repository.impl().Evaluate(flag, *context,
+                                                config_.options.interceptors);
       }
     }
-    RefreshIfStale(*session,
-                   std::max(std::chrono::milliseconds(0),
-                            std::chrono::duration_cast<std::chrono::milliseconds>(
-                                deadline - Clock::now())));
-    return ResolveFromEvaluation(
-        flag, std::move(default_value),
-        repository.impl().Evaluate(flag, *context,
-                                   config_.options.interceptors));
+    if (!evaluation) {
+      return not_ready("the features for this context have not arrived");
+    }
+    return ResolveFromEvaluation(flag, std::move(default_value), *evaluation);
   } catch (const std::exception& e) {
     return ErrorDetails(std::move(default_value), ErrorCode::kGeneral,
                         e.what());

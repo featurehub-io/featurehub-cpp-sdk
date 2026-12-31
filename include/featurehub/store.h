@@ -32,7 +32,9 @@ class FeatureStore {
 
   // Loads the store's features with repository->NotifyFeatures(features,
   // FeatureSource::kStore). An error is logged, and the provider carries on
-  // without the store.
+  // without the store. A provider does this before it connects to FeatureHub.
+  // Code that calls it itself has to as well: a store does not learn what the
+  // repository was given before.
   virtual absl::Status Attach(const FeatureStoreTarget& target) = 0;
   // Can be called more than once, but not after Attach has given an error: then
   // Attach has to clean up itself.

@@ -255,7 +255,8 @@ If the provider is shut down and registered again, `kReady` is given again once
 its features arrive. Read your flags again then: any of them may have changed,
 without a `kConfigurationChanged`.
 
-Listeners run on the provider's threads, so should not block.
+Listeners run on the provider's threads, so should not block for long: no other
+features arrive meanwhile.
 
 ## Overriding values
 
@@ -372,7 +373,8 @@ features should go on for `kStale` as well as for `kReady`, as it may only be to
 `kStale`. (The provider's own events always give `kReady` before
 `kStale`.)
 
-The factory is called each time the provider starts, with a new repository. If it
+The factory is called once each time the provider starts, with a new repository.
+If it throws, or returns nothing, the provider fails to start. If it
 uses the same connection each time, that has to give its features to the newest
 one.
 

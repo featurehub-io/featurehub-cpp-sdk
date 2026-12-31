@@ -95,6 +95,34 @@ class FeatureRepository::Impl {
   // store, has ever given a full set.
   bool has_source_set() const;
 
+  // Whether it has for the current context.
+  bool HasSourceAnswered() const;
+
+  // While one exists, listeners are not told anything on this thread. They are
+  // told what has been put off when it is destroyed, or by Tell: no lock may be
+  // held then, so make it before taking one.
+  class Deferral {
+   public:
+    explicit Deferral(Impl& repository) : repository_(repository) {
+      repository_.dispatcher_.Defer();
+    }
+    ~Deferral() {
+      repository_.dispatcher_.EndDefer();
+      repository_.Drain();
+    }
+    Deferral(const Deferral&) = delete;
+    Deferral& operator=(const Deferral&) = delete;
+    bool HasWaiting() const { return repository_.dispatcher_.HasWaiting(); }
+    void Tell() {
+      repository_.dispatcher_.EndDefer();
+      repository_.Drain();
+      repository_.dispatcher_.Defer();
+    }
+
+   private:
+    Impl& repository_;
+  };
+
   Evaluation Evaluate(
       std::string_view key, const internal::Attributes& context,
       const std::vector<std::shared_ptr<ValueInterceptor>>& interceptors) const;

@@ -8,13 +8,13 @@
 #include <nlohmann/json.hpp>
 #include <optional>
 #include <string>
-#include <thread>
 #include <utility>
 #include <vector>
 
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
 #include "featurehub/store.h"
+#include "src/thread_util.h"
 
 // What the Redis and Memcache stores have in common (feature-store.yaml in
 // featurehub-sdk-docs, redis_store and memcache_store). Several processes share
@@ -92,7 +92,7 @@ class SharedStore {
   const BackendFactory factory_;
   mutable std::mutex mutex_;
   std::shared_ptr<Worker> worker_;
-  std::thread thread_;
+  WorkerThread thread_;
 };
 
 }  // namespace featurehub::internal

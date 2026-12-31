@@ -17,7 +17,6 @@
 #include "src/hash.h"
 #include "src/js.h"
 #include "src/repository_impl.h"
-#include "src/thread_util.h"
 
 namespace featurehub::internal {
 namespace {
@@ -250,7 +249,7 @@ class SharedStore::Worker {
   // cannot bring back one that was deleted. One that is too large waits for a
   // change.
   bool IsUnfilled() const {
-    return known_ && !last_ && !write_found_features_ && !too_large_;
+    return known_ && !last_ && !found_ && !too_large_;
   }
 
   // A store that could not be used at the start is tried again sooner.
@@ -335,6 +334,7 @@ class SharedStore::Worker {
       return;
     }
     last_sha_ = stored.sha;
+    found_.reset();
     known_ = std::move(known);
     repository_has_set_ = true;
     settled_ = true;
@@ -458,7 +458,7 @@ class SharedStore::Worker {
         EraseIf(&unwritten_, is_removed);
         for (const std::optional<Features>* const seen :
              std::initializer_list<const std::optional<Features>*>{
-                 &last_, &known_before}) {
+                 &last_, &found_, &known_before}) {
           for (const json& feature : seen->value_or(Features())) {
             if (is_removed(feature)) note(feature);
           }
@@ -514,33 +514,39 @@ class SharedStore::Worker {
     too_large_ = false;
     for (int attempt = 0; attempt < options_.retry_update_count; ++attempt) {
       if (attempt > 0 && !WaitBackoff()) return false;
-      const absl::StatusOr<Stored> stored =
+      absl::StatusOr<Stored> stored =
           Try([this] { return backend_->BeginWrite(); });
       if (!stored.ok()) {
         error = stored.status().message();
         continue;
       }
       if (stored->features) {
-        write_found_features_ = true;
+        found_ = stored->features;
         for (const json& feature : *stored->features) {
           if (is_removed(feature)) note(feature);
         }
       }
-      const std::optional<Features>& base =
-          stored->features ? stored->features : known_ ? known_ : last_;
+      std::optional<Features> base = std::move(stored->features);
+      const bool is_stored = base.has_value();
+      if (!base && found_) {
+        // Emptied since: as it was, and never older versions than it had.
+        base = AsSent(Merge(unwritten_, *found_));
+      } else if (!base) {
+        base = known_ ? known_ : last_;
+      }
       if (!base) {
         // Never a lone feature as the whole set: a process that starts later
         // would take it for every feature.
         Connected(backend_->Abandon());
         return false;
       }
-      Features kept = *base;
+      Features kept = *std::move(base);
       EraseIf(&kept, [&](const json& f) {
         return is_removed(f) || IsUnremoved(f);
       });
       const Features features = Merge(incoming, std::move(kept));
       const std::string sha = FeaturesSha(features);
-      if (stored->features && stored->sha == sha) {
+      if (is_stored && stored->sha == sha) {
         Connected(backend_->Abandon());
         Remember(features, sha);
         return true;
@@ -573,6 +579,7 @@ class SharedStore::Worker {
       last_sha_.reset();
     }
     last_ = features;
+    found_.reset();
     ForgetWritten(features);
     unremoved_.clear();
     // Without what other processes have removed, and with what they have added:
@@ -659,7 +666,6 @@ class SharedStore::Worker {
   bool settled_ = false;
   bool first_write_pending_ = false;
   bool too_large_ = false;  // the last write was
-  bool write_found_features_ = false;  // in the store, if only to then fail
   // Whether the repository has had a full set, from FeatureHub or this store.
   bool repository_has_set_ = false;
   // Of the features last read or written; none while the repository lacks
@@ -667,6 +673,8 @@ class SharedStore::Worker {
   std::optional<std::string> last_sha_;
   // Those features: what a full set's missing features are judged against.
   std::optional<Features> last_;
+  // What a write that then failed found there, unless it has been loaded since.
+  std::optional<Features> found_;
   // The features this process has, whether or not they were written.
   std::optional<Features> known_;
   // The ones FeatureHub has sent this process, by id.
@@ -709,14 +717,14 @@ absl::Status SharedStore::Attach(const FeatureStoreTarget& target) {
     worker = std::make_shared<Worker>(options_, target, *std::move(backend));
     Worker::Follow(worker);
     worker_ = worker;
-    thread_ = std::thread([worker] { worker->Run(); });
+    thread_.Start([worker] { worker->Run(); });
   }
   worker->WaitUntilStarted(target.max_wait);
   return absl::OkStatus();
 }
 
 void SharedStore::Close() {
-  std::thread thread;
+  WorkerThread thread;
   {
     const std::lock_guard<std::mutex> lock(mutex_);
     if (worker_ == nullptr) return;
@@ -724,7 +732,7 @@ void SharedStore::Close() {
     worker_ = nullptr;
     thread = std::move(thread_);
   }
-  JoinOrDetach(thread);
+  thread.Stop();
 }
 
 bool SharedStore::connected() const {

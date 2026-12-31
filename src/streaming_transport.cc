@@ -17,7 +17,6 @@
 #include "src/js.h"
 #include "src/limits.h"
 #include "src/sse.h"
-#include "src/thread_util.h"
 
 namespace featurehub::internal {
 
@@ -314,14 +313,14 @@ StreamingTransport::StreamingTransport(TransportTarget target)
 StreamingTransport::~StreamingTransport() { StreamingTransport::Close(); }
 
 void StreamingTransport::Start() {
-  thread_ = std::thread([worker = worker_] { worker->Run(); });
+  thread_.Start([worker = worker_] { worker->Run(); });
 }
 
 void StreamingTransport::ContextChanged() { worker_->ContextChanged(); }
 
 void StreamingTransport::Close() {
   worker_->Close();
-  JoinOrDetach(thread_);
+  thread_.Stop();
 }
 
 }  // namespace featurehub::internal

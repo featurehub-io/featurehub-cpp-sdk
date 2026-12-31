@@ -184,6 +184,11 @@ bool FeatureRepository::Impl::has_source_set() const {
   return source_generation_.has_value() || only_source_set_;
 }
 
+bool FeatureRepository::Impl::HasSourceAnswered() const {
+  const std::lock_guard<std::mutex> lock(mutex_);
+  return source_generation_ == context_.generation;
+}
+
 void FeatureRepository::Impl::Close() {
   {
     const std::lock_guard<std::mutex> lock(mutex_);

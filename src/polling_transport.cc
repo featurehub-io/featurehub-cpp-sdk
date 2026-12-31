@@ -11,7 +11,6 @@
 #include "src/http.h"
 #include "src/js.h"
 #include "src/repository_impl.h"
-#include "src/thread_util.h"
 
 namespace featurehub::internal {
 
@@ -94,8 +93,19 @@ class PollingTransport::Worker {
  private:
   enum class Outcome { kDone, kFailed, kSuperseded, kStopped };
 
-  // Makes a request with the lock released.
+  // Makes a request with the lock released. It has finished before listeners
+  // are told what it brought: one may read a flag, which waits for it.
   void Request(std::unique_lock<std::mutex>& lock) {
+    {
+      const FeatureRepository::Impl::Deferral deferral(
+          target_.repository->impl());
+      MakeRequest(lock);
+      lock.unlock();
+    }
+    lock.lock();
+  }
+
+  void MakeRequest(std::unique_lock<std::mutex>& lock) {
     const SourceContext context = target_.repository->CurrentContext();
     in_flight_ = true;
     in_flight_generation_ = context.generation;
@@ -269,7 +279,7 @@ PollingTransport::PollingTransport(TransportTarget target)
 PollingTransport::~PollingTransport() { PollingTransport::Close(); }
 
 void PollingTransport::Start() {
-  thread_ = std::thread([worker = worker_] { worker->Run(); });
+  thread_.Start([worker = worker_] { worker->Run(); });
 }
 
 void PollingTransport::ContextChanged() { worker_->ContextChanged(); }
@@ -280,7 +290,7 @@ void PollingTransport::RefreshIfStale(milliseconds max_wait) {
 
 void PollingTransport::Close() {
   worker_->Close();
-  JoinOrDetach(thread_);
+  thread_.Stop();
 }
 
 }  // namespace featurehub::internal

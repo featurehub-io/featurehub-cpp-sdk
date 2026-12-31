@@ -968,7 +968,7 @@ TEST(Provider, IsNotFatalOnceRegisteredAgain) {
   });
   ProviderOptions options =
       PollingOptions(server, 30ms, kServerKey, ConnectMode::kPassivePolling);
-  options.wait_for_ready = 20ms;
+  options.wait_for_ready = 500ms;
   const auto provider = Make(options);
   EventLog log(*provider);
   const auto ling = EvaluationContext::Builder()
@@ -1025,6 +1025,382 @@ TEST(Provider, AFailureWhileTheConnectionIsMade) {
   EXPECT_EQ(log.AtLeast(2),
             (std::vector<std::string>{"READY", "ERROR PROVIDER_FATAL"}));
   ASSERT_TRUE(provider->Shutdown().ok());
+}
+
+// Reading a flag with the user's new plan asks for it, and waits, though no
+// features have come yet.
+TEST(Provider, ANewPlanBeforeAnyFeatures) {
+  const auto with_plan = [](const char* plan) {
+    return EvaluationContext::Builder()
+        .WithTargetingKey("ling")
+        .WithAttribute("plan", plan)
+        .Build();
+  };
+  for (const ConnectMode mode :
+       {ConnectMode::kActivePolling, ConnectMode::kPassivePolling,
+        ConnectMode::kStreaming}) {
+    SCOPED_TRACE(static_cast<int>(mode));
+    std::atomic<int> paid_requests{0};
+    TestServer server([&](const Request& request, int, TestServer::Reply& r) {
+      const std::string context = request.Header("x-featurehub");
+      if (context != "plan=paid,userkey=ling") return r.Send(503);
+      if (++paid_requests == 1) std::this_thread::sleep_for(250ms);
+      const json features =
+          json::array({Feature("1", "who", 1, "STRING", context)});
+      if (mode != ConnectMode::kStreaming) return r.Send(200, Body(features));
+      r.Stream();
+      r.Event("features", features.dump());
+      r.Hang();
+    });
+    ProviderOptions options =
+        mode == ConnectMode::kStreaming
+            ? OptionsFor(server, kServerKey)
+            : PollingOptions(server, 60s, kServerKey, mode);
+    options.reconnect_policy.status_delay = 60s;
+    options.wait_for_ready = 100ms;
+    const auto provider = Make(options);
+    ASSERT_FALSE(provider->Init(with_plan("free")).ok());
+    // For its own plan it does not wait.
+    auto start = std::chrono::steady_clock::now();
+    EXPECT_EQ(Read(*provider, "who", with_plan("free")), "always wonder");
+    EXPECT_LT(std::chrono::steady_clock::now() - start, 80ms);
+    // Not in time, and then the next read waits for the same request.
+    start = std::chrono::steady_clock::now();
+    EXPECT_EQ(Read(*provider, "who", with_plan("paid")), "always wonder");
+    EXPECT_GE(std::chrono::steady_clock::now() - start, 100ms);
+    EXPECT_TRUE(Eventually([&] {
+      return Read(*provider, "who", with_plan("paid")) ==
+             "plan=paid,userkey=ling";
+    }));
+    EXPECT_EQ(paid_requests, 1);
+    ASSERT_TRUE(provider->Shutdown().ok());
+  }
+}
+
+// What an application's own factory can do wrong: it is asked once.
+TEST(Provider, AFactoryThatFails) {
+  enum class Fault { kNothing, kThrows, kThrowsAnything, kThrowsWithFeatures };
+  for (const Fault fault : {Fault::kNothing, Fault::kThrows,
+                            Fault::kThrowsAnything, Fault::kThrowsWithFeatures}) {
+    SCOPED_TRACE(static_cast<int>(fault));
+    int asked = 0;
+    ProviderOptions options;
+    options.send_context = true;
+    options.wait_for_ready = 5s;
+    options.log = [](LogLevel, std::string_view) {};
+    options.transport_factory =
+        [&](const TransportTarget& target) -> std::unique_ptr<Transport> {
+      ++asked;
+      if (fault == Fault::kThrows) throw std::runtime_error("juad");
+      if (fault == Fault::kThrowsAnything) throw 7;
+      if (fault == Fault::kThrowsWithFeatures) {
+        target.repository->NotifyFeatures(
+            json::array({Feature("1", "kwong", 1, "STRING", "pastry")}));
+        throw 7;
+      }
+      return nullptr;
+    };
+    const auto provider = Make(options);
+    const auto start = std::chrono::steady_clock::now();
+    absl::Status status;
+    ASSERT_NO_THROW(status = provider->Init(Eating("tofu")));
+    EXPECT_LT(std::chrono::steady_clock::now() - start, 2s);
+    const bool has_features = fault == Fault::kThrowsWithFeatures;
+    EXPECT_EQ(status.ok(), has_features) << status;
+    EXPECT_TRUE(provider->connection_failed());
+    EXPECT_EQ(provider->IsReady(), has_features);  // Stale
+    EXPECT_EQ(Read(*provider, "kwong", Eating("tofu")),
+              has_features ? "pastry" : "always wonder");
+    EXPECT_FALSE(provider->SetContext(Eating("char-siu")).ok());
+    EXPECT_EQ(asked, 1);
+    ASSERT_TRUE(provider->Shutdown().ok());
+  }
+}
+
+// Conformance transport-context-again.
+TEST(Provider, AConnectionThatFailedToTakeTheContextIsToldAgain) {
+  FakeSource source;
+  ProviderOptions options = FakeOptions(source);
+  options.send_context = true;
+  options.wait_for_ready = 50ms;
+  const auto send = [](FakeSource& s) {
+    const SourceContext context = s.repository->CurrentContext();
+    s.repository->NotifyFeatures(
+        json::array({Feature("1", "who", 1, "STRING", context.header)}),
+        FeatureSource::kFeatureHub, context.generation);
+  };
+  source.on_start = send;
+  const auto provider = Make(options);
+  for (const bool replacement : {false, true}) {
+    SCOPED_TRACE(replacement);
+    ASSERT_TRUE(provider->Init(Eating("tofu")).ok());
+    source.context_changes = 0;
+    source.on_context = [](FakeSource&) { throw std::runtime_error("juad"); };
+    EXPECT_FALSE(provider->SetContext(Eating("char-siu")).ok());
+    source.on_context = send;
+    EXPECT_EQ(Read(*provider, "who", Eating("char-siu")), "always wonder");
+    EXPECT_EQ(source.context_changes, 1);
+    EXPECT_TRUE(provider->SetContext(Eating("char-siu")).ok());
+    EXPECT_EQ(source.context_changes, 2);
+    EXPECT_EQ(Read(*provider, "who", Eating("pastry")), SnackHeader("pastry"));
+    EXPECT_EQ(source.context_changes, 3);
+    ASSERT_TRUE(provider->Shutdown().ok());
+  }
+}
+
+// Conformance listeners-still-true, with threads: a listener waits for another
+// thread that uses the provider. No lock or thread is waited for in return.
+TEST(Provider, AListenerThatWaitsForAnotherThread) {
+  const auto with_plan = [](const char* plan) {
+    return EvaluationContext::Builder()
+        .WithTargetingKey("ling")
+        .WithAttribute("plan", plan)
+        .Build();
+  };
+  enum class Source { kPolling, kPassive, kStreaming, kCustom, kCustomAsMade };
+  for (const bool replace : {true, false}) {
+    for (const Source from :
+         {Source::kPolling, Source::kPassive, Source::kStreaming,
+          Source::kCustom, Source::kCustomAsMade}) {
+      if (!replace && from == Source::kCustomAsMade) continue;  // none to use
+      SCOPED_TRACE(replace);
+      SCOPED_TRACE(static_cast<int>(from));
+      std::atomic<int> version{1};
+      std::atomic<bool> reject{false};
+      TestServer server([&](const Request& request, int, TestServer::Reply& r) {
+        if (reject) return r.Send(403);
+        const json features =
+            json::array({Feature("1", "who", version, "STRING",
+                                 request.Header("x-featurehub"))});
+        if (from != Source::kStreaming) return r.Send(200, Body(features));
+        r.Stream();
+        r.Event("features", features.dump());
+        for (int i = 0; i < 400 && version == 1 && !reject; ++i) {
+          std::this_thread::sleep_for(5ms);
+        }
+        if (reject) return;
+        json changed = features;
+        changed[0]["version"] = 2;
+        r.Event("features", changed.dump());
+        r.Hang();
+      });
+      ProviderOptions options =
+          from == Source::kStreaming
+              ? OptionsFor(server, kServerKey)
+              : PollingOptions(server, 20ms, kServerKey,
+                               from == Source::kPassive
+                                   ? ConnectMode::kPassivePolling
+                                   : ConnectMode::kActivePolling);
+      options.reconnect_policy.network_delay = 5ms;
+      options.wait_for_ready = 6s;
+      std::shared_ptr<FeatureRepository> repository;
+      if (from == Source::kCustom || from == Source::kCustomAsMade) {
+        struct Custom : Transport {
+          explicit Custom(std::shared_ptr<FeatureRepository> r)
+              : repository(std::move(r)) {}
+          void Start() override { ContextChanged(); }
+          void ContextChanged() override {
+            const SourceContext context = repository->CurrentContext();
+            repository->NotifyFeatures(
+                json::array({Feature("1", "who", ++sent, "STRING",
+                                     context.header)}),
+                FeatureSource::kFeatureHub, context.generation);
+          }
+          void Close() override {}
+          std::shared_ptr<FeatureRepository> repository;
+          int sent = 0;
+        };
+        options.transport_factory = [&](const TransportTarget& target) {
+          repository = target.repository;
+          if (from == Source::kCustomAsMade && reject.exchange(false)) {
+            target.repository->NotifyFailure("rejected");
+          }
+          return std::make_unique<Custom>(target.repository);
+        };
+      }
+      const auto provider = Make(options);
+      std::atomic<int> told{0};
+      std::atomic<bool> done{false};
+      const auto use_it = [&] {
+        if (told++ > 0) return;
+        const auto start = std::chrono::steady_clock::now();
+        // Not joined: a hang is a failure, not the end of the tests.
+        auto finished = std::make_shared<std::atomic<bool>>(false);
+        std::thread([&, finished] {
+          if (replace) {
+            reject = false;
+            EXPECT_TRUE(provider->Shutdown().ok());
+            EXPECT_TRUE(provider->Init(with_plan("free")).ok());
+            EXPECT_TRUE(provider->SetContext(with_plan("paid")).ok());
+            EXPECT_EQ(Read(*provider, "who", with_plan("paid")),
+                      "plan=paid,userkey=ling");
+          } else {
+            // The plan it has: another's features need the thread that waits.
+            EXPECT_EQ(Read(*provider, "who", with_plan("free")),
+                      "plan=free,userkey=ling");
+          }
+          *finished = true;
+        }).detach();
+        EXPECT_TRUE(Eventually([&] { return finished->load(); }));
+        EXPECT_LT(std::chrono::steady_clock::now() - start, 4s);
+        done = true;
+      };
+      if (replace) {
+        provider->AddConnectionEventListener([&](ConnectionEvent) { use_it(); });
+      } else {
+        provider->AddEventListener([&](const ProviderEvent& event) {
+          if (event.type == ProviderEventType::kConfigurationChanged) use_it();
+        });
+      }
+      if (from == Source::kCustomAsMade) {
+        reject = true;
+        EXPECT_FALSE(provider->Init(with_plan("free")).ok());
+      } else {
+        ASSERT_TRUE(provider->Init(with_plan("free")).ok());
+        // Kept, as a transport would.
+        const std::shared_ptr<FeatureRepository> old = repository;
+        if (from == Source::kCustom && replace) {
+          old->NotifyFailure("rejected");
+        } else if (from == Source::kCustom) {
+          old->NotifyFeature(
+              Feature("1", "who", 9, "STRING", "plan=free,userkey=ling"));
+        } else if (replace) {
+          reject = true;
+        } else {
+          version = 2;
+        }
+      }
+      EXPECT_TRUE(Eventually([&] {
+        if (from == Source::kPassive && told == 0) {
+          Read(*provider, "who", with_plan("free"));
+        }
+        return done.load();
+      }));
+      EXPECT_FALSE(provider->connection_failed());
+      ASSERT_TRUE(provider->Shutdown().ok());
+    }
+  }
+}
+
+// The same for what a connection reports as it is told the context, and as a
+// flag is read.
+TEST(Provider, AListenerThatWaitsForAnotherThreadsRead) {
+  struct Custom : Transport {
+    explicit Custom(std::shared_ptr<FeatureRepository> r)
+        : repository(std::move(r)) {}
+    void Start() override { Send(); }
+    void ContextChanged() override { Send(); }
+    void RefreshIfStale(std::chrono::milliseconds) override {
+      if (refresh.exchange(false)) Send();
+    }
+    void Close() override {}
+    void Send() {
+      const SourceContext context = repository->CurrentContext();
+      repository->NotifyFeatures(
+          json::array({Feature("1", "who", ++sent, "STRING", context.header)}),
+          FeatureSource::kFeatureHub, context.generation);
+    }
+    std::shared_ptr<FeatureRepository> repository;
+    std::atomic<int> sent{0};
+    std::atomic<bool> refresh{false};
+  };
+  Custom* custom = nullptr;
+  ProviderOptions options;
+  options.send_context = true;
+  options.wait_for_ready = 3s;
+  options.log = [](LogLevel, std::string_view) {};
+  options.transport_factory = [&](const TransportTarget& target) {
+    auto made = std::make_unique<Custom>(target.repository);
+    custom = made.get();
+    return made;
+  };
+  const auto provider = Make(options);
+  ASSERT_TRUE(provider->Init(Eating("tofu")).ok());
+  std::string snack;
+  int told = 0;
+  const auto read = [&] {
+    ++told;
+    std::thread([&] {
+      EXPECT_EQ(Read(*provider, "who", Eating(snack)), SnackHeader(snack));
+    }).join();
+  };
+  provider->AddEventListener([&](const ProviderEvent&) { read(); });
+  // Told that readiness is Stale, before the new features are asked for.
+  custom->repository->AddReadinessListener([&](Readiness) { read(); });
+  const auto start = std::chrono::steady_clock::now();
+  snack = "char-siu";
+  EXPECT_EQ(Read(*provider, "who", Eating(snack)), SnackHeader(snack));
+  snack = "pastry";
+  EXPECT_TRUE(provider->SetContext(Eating(snack)).ok());
+  custom->refresh = true;
+  EXPECT_EQ(Read(*provider, "who", Eating(snack)), SnackHeader(snack));
+  EXPECT_LT(std::chrono::steady_clock::now() - start, 2s);
+  EXPECT_GE(told, 3);
+  ASSERT_TRUE(provider->Shutdown().ok());
+}
+
+// Conformance transport-context-again, with a store: its features are used
+// while an application's own connection is asked again, until that answers.
+TEST(Provider, AConnectionIsAskedAgainWhileAStoreHasAnswered) {
+  struct Stored : FeatureStore {
+    absl::Status Attach(const FeatureStoreTarget& target) override {
+      target.repository->NotifyFeatures(
+          json::array({Feature("1", "who", 1, "STRING", "stored")}),
+          FeatureSource::kStore);
+      return absl::OkStatus();
+    }
+  };
+  FakeSource source;
+  ProviderOptions options = FakeOptions(source);
+  options.send_context = true;
+  options.stores = {std::make_shared<Stored>()};
+  const auto provider = Make(options);
+  ASSERT_TRUE(provider->Init(Eating("tofu")).ok());
+  source.on_context = [](FakeSource&) { throw std::runtime_error("juad"); };
+  EXPECT_TRUE(provider->SetContext(Eating("tofu")).ok());
+  EXPECT_EQ(source.context_changes, 1);
+  EXPECT_EQ(Read(*provider, "who", Eating("tofu")), "stored");
+  EXPECT_EQ(source.repository->readiness(), Readiness::kReady);
+  source.on_context = [](FakeSource& s) {
+    s.repository->NotifyFeatures(
+        json::array({Feature("1", "who", 2, "STRING", "FeatureHub's")}));
+  };
+  EXPECT_TRUE(provider->SetContext(Eating("tofu")).ok());
+  EXPECT_EQ(source.context_changes, 2);
+  EXPECT_EQ(Read(*provider, "who", Eating("tofu")), "FeatureHub's");
+  // It has answered.
+  EXPECT_TRUE(provider->SetContext(Eating("tofu")).ok());
+  EXPECT_EQ(source.context_changes, 2);
+  ASSERT_TRUE(provider->Shutdown().ok());
+}
+
+// The replacement a listener starts is refused: the event is still true, and
+// the next listener is told, whichever thread it was started from.
+TEST(Provider, AListenerWhoseReplacementIsRefused) {
+  for (const bool on_another_thread : {false, true}) {
+    SCOPED_TRACE(on_another_thread);
+    FakeSource source;
+    source.on_start = [](FakeSource& s) {
+      s.repository->NotifyFeatures(
+          json::array({Feature("1", "kwong", 1, "STRING", "pastry")}));
+    };
+    ProviderOptions options = FakeOptions(source);
+    options.edge_url = "http://127.0.0.1:1";
+    options.api_key = kServerKey;
+    const auto provider = Make(options);
+    const auto replace = [&] {
+      EXPECT_TRUE(provider->Shutdown().ok());
+      EXPECT_FALSE(provider->Init(User("sirilak")).ok());  // refused
+    };
+    int second = 0;
+    provider->AddConnectionEventListener([&](ConnectionEvent) {
+      on_another_thread ? std::thread(replace).join() : replace();
+    });
+    provider->AddConnectionEventListener([&](ConnectionEvent) { ++second; });
+    ASSERT_TRUE(provider->Init(User("ling")).ok());
+    source.repository->NotifyFailure("rejected");
+    EXPECT_EQ(second, 1);
+  }
 }
 
 // A listener told of the new connection's failure replaces it again: the newest
