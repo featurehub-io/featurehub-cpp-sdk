@@ -106,6 +106,13 @@ class FeatureRepository::Impl
   // the answer: callers who wait for the same request share its failure.
   std::atomic<uint64_t> failed_polls{0};
   std::atomic<uint64_t> failed_polls_when_asked{0};
+  // The newest of those who ask at once is the one that counts.
+  void AskAgainAfter(uint64_t failed) {
+    uint64_t before = failed_polls_when_asked;
+    while (before < failed && !failed_polls_when_asked.compare_exchange_weak(
+                                  before, failed)) {
+    }
+  }
 
   // How many are waiting for features now.
   std::atomic<int> waiting{0};

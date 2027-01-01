@@ -62,7 +62,8 @@ struct TransportTarget {
 // kStore: a store's features are not the source's answer.
 //
 // No method may block, except RefreshIfStale for at most `max_wait`, and
-// Close.
+// Close. In particular, ContextChanged must not wait for another thread that
+// uses the provider: that one may be waiting for it.
 class Transport {
  public:
   virtual ~Transport() = default;
@@ -82,7 +83,7 @@ class Transport {
 
   // Stops, and releases connections. Listeners are called on the thread that
   // notifies the repository, and one may be waiting for this: do not wait for
-  // such a thread without a limit.
+  // such a thread without a limit. An exception is logged.
   virtual void Close() = 0;
 };
 

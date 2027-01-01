@@ -4,8 +4,11 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <array>
+#include <stdexcept>
 #include <utility>
 
+#include "absl/strings/match.h"
 #include "src/dispatcher.h"
 #include "src/polling_transport.h"
 #include "src/streaming_transport.h"
@@ -2711,6 +2714,334 @@ TEST(Provider, AListenerThatRemovesItself) {
     repository.NotifyFeature(Feature("3", "chago", 1, "STRING", "fiona"));
     repository.MarkEnvironmentStale();
     EXPECT_EQ(told, 1);
+  }
+}
+
+// Conformance listeners-still-true: everything is closed once, though one fails
+// to close, or shuts the provider down itself.
+TEST(Provider, ClosesEverythingOnce) {
+  enum Fault { kThrows, kShutsDown };
+  struct State {
+    void Close(int which) {
+      ++closed[which];
+      if (which == 2) return;
+      if (fault == kThrows) throw std::runtime_error("cannot close");
+      provider->Shutdown().IgnoreError();
+    }
+    Fault fault;
+    FeatureHubProvider* provider = nullptr;
+    std::array<int, 3> closed{};
+  };
+  struct Store : FeatureStore {
+    Store(State* s, int n) : state(s), number(n) {}
+    absl::Status Attach(const FeatureStoreTarget&) override {
+      return absl::OkStatus();
+    }
+    void Close() override { state->Close(number); }
+    State* state;
+    int number;
+  };
+  struct Connection : Transport {
+    explicit Connection(State* s) : state(s) {}
+    void Start() override {}
+    void Close() override { state->Close(0); }
+    State* state;
+  };
+  for (const Fault fault : {kThrows, kShutsDown}) {
+    // Init closes the stores of one that is rejected at once. One rejected
+    // later does so as it is told.
+    for (const int rejected : {0, 1, 2}) {
+      for (const bool destroyed : {false, true}) {
+        SCOPED_TRACE(fault);
+        SCOPED_TRACE(rejected);
+        SCOPED_TRACE(destroyed);
+        State state;
+        state.fault = fault;
+        std::atomic<int> errors{0};
+        std::shared_ptr<FeatureRepository> repository;
+        ProviderOptions options;
+        options.log = [&](LogLevel level, std::string_view message) {
+          errors += level == LogLevel::kError &&
+                    absl::StrContains(message, "cannot close");
+        };
+        options.wait_for_ready = 50ms;
+        options.stores = {std::make_shared<Store>(&state, 1),
+                          std::make_shared<Store>(&state, 2)};
+        options.transport_factory = [&](const TransportTarget& target) {
+          repository = target.repository;
+          if (rejected == 0) repository->NotifyFeatures(json::array());
+          if (rejected == 1) repository->NotifyFailure("rejected");
+          return std::make_unique<Connection>(&state);
+        };
+        auto provider = Make(options);
+        state.provider = provider.get();
+        EXPECT_EQ(provider->Init(User("ling")).ok(), rejected == 0);
+        if (rejected == 2) repository->NotifyFailure("rejected");
+        if (!destroyed) ASSERT_TRUE(provider->Shutdown().ok());
+        provider.reset();
+        EXPECT_THAT(state.closed, ElementsAre(1, 1, 1));
+        EXPECT_EQ(errors, fault == kThrows ? 2 : 0);
+      }
+    }
+  }
+}
+
+// One that is closed as it is being attached is attached by the time that ends.
+TEST(Provider, AStoreAttachedAsTheProviderShutsDown) {
+  struct Store : FeatureStore {
+    absl::Status Attach(const FeatureStoreTarget&) override {
+      provider->Shutdown().IgnoreError();
+      attached = true;
+      return status;
+    }
+    void Close() override { attached = false; }
+    FeatureHubProvider* provider = nullptr;
+    absl::Status status;
+    bool attached = false;
+  };
+  for (const bool fails : {false, true}) {
+    FakeSource source;
+    ProviderOptions options = FakeOptions(source);
+    const auto store = std::make_shared<Store>();
+    if (fails) store->status = absl::UnavailableError("chago");
+    options.stores = {store};
+    const auto provider = Make(options);
+    store->provider = provider.get();
+    EXPECT_FALSE(provider->Init(User("ling")).ok());
+    EXPECT_EQ(store->attached, fails);
+  }
+}
+
+// may_hold_up allows these to hang, if the documentation says so. None does: a
+// read as the provider starts does not wait for it.
+TEST(Provider, WhatStartsItCanWaitForAnotherThreadsRead) {
+  for (const bool send_context : {false, true}) {
+    struct Store : FeatureStore {
+      absl::Status Attach(const FeatureStoreTarget&) override {
+        read();
+        return absl::OkStatus();
+      }
+      std::function<void()> read;
+    };
+    FakeSource source;
+    source.on_start = [](FakeSource& s) {
+      s.repository->NotifyFeatures(json::array());
+    };
+    ProviderOptions options = FakeOptions(source);
+    options.send_context = send_context;
+    options.wait_for_ready = 5s;
+    FeatureHubProvider* provider = nullptr;
+    int reads = 0;
+    const auto store = std::make_shared<Store>();
+    store->read = [&] {
+      std::thread([&] {
+        EXPECT_EQ(Read(*provider, "who", Eating("tofu")), "always wonder");
+        ++reads;
+      }).join();
+    };
+    options.stores = {store};
+    options.transport_factory = [&, make = options.transport_factory](
+                                    const TransportTarget& target) {
+      store->read();
+      return make(target);
+    };
+    const auto owner = Make(options);
+    provider = owner.get();
+    const auto start = std::chrono::steady_clock::now();
+    EXPECT_TRUE(owner->Init(Eating("tofu")).ok());
+    EXPECT_LT(std::chrono::steady_clock::now() - start, 1s);
+    EXPECT_EQ(reads, 2);
+  }
+}
+
+// A connection of the application's own may change the plan as it is told of
+// one, or start a read for another.
+TEST(Provider, AConnectionThatChangesTheContextAgain) {
+  for (const bool by_reading : {false, true}) {
+    SCOPED_TRACE(by_reading);
+    FakeSource source;
+    std::vector<std::string> told;
+    FeatureHubProvider* provider = nullptr;
+    const auto send = [](FakeSource& s) {
+      const SourceContext context = s.repository->CurrentContext();
+      s.repository->NotifyFeatures(
+          json::array({Feature("1", "who", 1, "STRING", context.header)}),
+          FeatureSource::kFeatureHub, context.generation);
+    };
+    source.on_start = send;
+    source.on_context = [&](FakeSource& s) {
+      const std::string context = s.repository->CurrentContext().header;
+      told.push_back(context);
+      if (context == SnackHeader("gold")) return send(s);
+      if (by_reading) {
+        EXPECT_EQ(Read(*provider, "who", Eating("gold")), SnackHeader("gold"));
+      } else {
+        EXPECT_TRUE(provider->SetContext(Eating("gold")).ok());
+      }
+    };
+    ProviderOptions options = FakeOptions(source);
+    options.send_context = true;
+    options.wait_for_ready = 2s;
+    const auto owner = Make(options);
+    provider = owner.get();
+    ASSERT_TRUE(owner->Init(Eating("tofu")).ok());
+    const auto start = std::chrono::steady_clock::now();
+    EXPECT_TRUE(owner->SetContext(Eating("paid")).ok());
+    EXPECT_LT(std::chrono::steady_clock::now() - start, 1s);
+    EXPECT_THAT(told, ElementsAre(SnackHeader("paid"), SnackHeader("gold")));
+    EXPECT_EQ(Read(*owner, "who", Eating("gold")), SnackHeader("gold"));
+    EXPECT_EQ(told.size(), 2);
+  }
+}
+
+// Conformance own_wait: reads of one plan share a request whatever else is
+// queued, but the last plan the application sets is the last requested.
+TEST(Provider, TheLastContextSetIsTheLastRequested) {
+  for (const bool first_is_waited_for : {false, true}) {
+    SCOPED_TRACE(first_is_waited_for);
+    FakeSource source;
+    std::mutex mutex;
+    std::vector<std::string> told;
+    source.on_start = [](FakeSource& s) {
+      s.repository->NotifyFeatures(json::array());
+    };
+    source.on_context = [&](FakeSource& s) {
+      const SourceContext context = s.repository->CurrentContext();
+      const std::lock_guard<std::mutex> lock(mutex);
+      told.push_back(context.header);
+      if (told.size() == 1) return;  // the first is not answered
+      s.repository->NotifyFeatures(
+          json::array({Feature("1", "who", 1, "STRING", context.header)}),
+          FeatureSource::kFeatureHub, context.generation);
+    };
+    ProviderOptions options = FakeOptions(source);
+    options.send_context = true;
+    options.wait_for_ready = 700ms;
+    const auto provider = Make(options);
+    ASSERT_TRUE(provider->Init(Eating("tofu")).ok());
+    std::vector<std::thread> threads;
+    const auto start = [&](auto call) {
+      threads.emplace_back(call);
+      std::this_thread::sleep_for(50ms);
+    };
+    if (!first_is_waited_for) {
+      start([&] { Read(*provider, "who", Eating("char-siu")); });
+    }
+    start([&] { provider->SetContext(Eating("paid")).IgnoreError(); });
+    start([&] { EXPECT_TRUE(provider->SetContext(Eating("gold")).ok()); });
+    start([&] { EXPECT_TRUE(provider->SetContext(Eating("paid")).ok()); });
+    for (std::thread& thread : threads) thread.join();
+    EXPECT_EQ(source.repository->CurrentContext().header, SnackHeader("paid"));
+    EXPECT_EQ(told.back(), SnackHeader("paid"));
+  }
+}
+
+// Conformance context-changed-by-a-listener: one changes the plan straight back,
+// or reads a flag for the plan it was.
+TEST(Provider, AListenerThatChangesTheContextBack) {
+  enum Way { kActive, kPassive, kStreaming, kOwn };
+  enum Back { kSet, kSetOnAnotherThread, kRead };
+  for (const Way way : {kActive, kPassive, kStreaming, kOwn}) {
+    for (const Back back : {kSet, kSetOnAnotherThread, kRead}) {
+      for (const bool by_reading : {false, true}) {
+        SCOPED_TRACE(way);
+        SCOPED_TRACE(back);
+        SCOPED_TRACE(by_reading);
+        std::atomic<int> version{0};
+        // It says that nothing has changed whenever it can.
+        TestServer server([&](const Request& request, int, TestServer::Reply& r) {
+          if (request.Has("if-none-match")) return r.Send(304);
+          const std::string context = request.Header("x-featurehub");
+          const json features =
+              json::array({Feature("1", "who", ++version, "STRING", context)});
+          if (way != kStreaming) {
+            return r.Send(200, Body(features), "ETag: \"orm\"\r\n");
+          }
+          r.Stream();
+          r.Event("features", features.dump(), "orm");
+          r.Hang();
+        });
+        FakeSource source;
+        std::vector<std::string> told;
+        std::vector<std::thread> answers;
+        source.on_start = source.on_context = [&](FakeSource& s) {
+          const SourceContext context = s.repository->CurrentContext();
+          told.push_back(context.header);
+          answers.emplace_back([&version, r = s.repository, context] {
+            std::this_thread::sleep_for(50ms);
+            r->NotifyFeatures(
+                json::array(
+                    {Feature("1", "who", ++version, "STRING", context.header)}),
+                FeatureSource::kFeatureHub, context.generation);
+          });
+        };
+        ProviderOptions options =
+            way == kOwn         ? FakeOptions(source)
+            : way == kStreaming ? OptionsFor(server, kServerKey)
+                                : PollingOptions(
+                                      server, 200ms, kServerKey,
+                                      way == kPassive
+                                          ? ConnectMode::kPassivePolling
+                                          : ConnectMode::kActivePolling);
+        if (way == kActive) options.poll_interval = 60s;
+        options.send_context = true;
+        options.wait_for_ready = 3s;
+        const TransportFactory own = options.transport_factory;
+        std::shared_ptr<FeatureRepository> repository;
+        FeatureHubProvider* provider = nullptr;
+        int stale = 0;
+        options.transport_factory =
+            [&](const TransportTarget& target) -> std::unique_ptr<Transport> {
+          repository = target.repository;
+          repository->AddReadinessListener([&](Readiness readiness) {
+            if (readiness != Readiness::kStale || stale++ > 0) return;
+            const auto change = [&] {
+              if (back == kRead) {
+                EXPECT_EQ(Read(*provider, "who", Eating("tofu")),
+                          SnackHeader("tofu"));
+              } else {
+                EXPECT_TRUE(provider->SetContext(Eating("tofu")).ok());
+              }
+            };
+            back == kSetOnAnotherThread ? std::thread(change).join() : change();
+          });
+          if (own) return own(target);
+          if (way == kStreaming) {
+            return std::make_unique<internal::StreamingTransport>(target);
+          }
+          return std::make_unique<internal::PollingTransport>(target);
+        };
+        const auto owner = Make(options);
+        provider = owner.get();
+        ASSERT_TRUE(owner->Init(Eating("tofu")).ok());
+        std::this_thread::sleep_for(250ms);  // the passive interval has passed
+        const auto start = std::chrono::steady_clock::now();
+        if (by_reading) {
+          const std::string value = Read(*owner, "who", Eating("char-siu"));
+          EXPECT_TRUE(value == "always wonder" ||
+                      value == SnackHeader("char-siu"))
+              << value;
+        } else {
+          EXPECT_TRUE(owner->SetContext(Eating("char-siu")).ok());
+        }
+        EXPECT_LT(std::chrono::steady_clock::now() - start, 1s);
+        EXPECT_EQ(stale, 1);
+        EXPECT_TRUE(Eventually(
+            [&] { return repository->readiness() == Readiness::kReady; }));
+        EXPECT_EQ(Read(*owner, "who", Eating("tofu")), SnackHeader("tofu"));
+        if (way != kOwn) {
+          for (const Request& request : server.requests()) {
+            told.push_back(request.Header("x-featurehub"));
+          }
+        }
+        EXPECT_EQ(told.back(), SnackHeader("tofu"));
+        EXPECT_GE(std::count(told.begin(), told.end(), SnackHeader("tofu")), 2);
+        EXPECT_LE(
+            std::count(told.begin(), told.end(), SnackHeader("char-siu")), 1);
+        for (std::thread& answer : answers) answer.join();
+        ASSERT_TRUE(owner->Shutdown().ok());
+      }
+    }
   }
 }
 

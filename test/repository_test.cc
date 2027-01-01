@@ -309,6 +309,32 @@ TEST_F(RepositoryTest, AnIgnoredFeatureOfAStoresIsNotRemoved) {
   }
 }
 
+// Two others of the store's have the kept one's key, in every order.
+TEST_F(RepositoryTest, EveryIgnoredFeatureOfAStoresIsInItsSet) {
+  for (const int version : {1, 2}) {
+    std::vector<json> stored{Feature("1", "uni", 1, "STRING", "uni"),
+                             Feature("2", "chago", 2, "STRING", "fiona"),
+                             Feature("3", "chago", version, "STRING", "tofu")};
+    std::sort(stored.begin(), stored.end());
+    do {
+      SCOPED_TRACE(json(stored));
+      FeatureRepository repository;
+      repository.NotifyFeatures(
+          json::array({Feature("1", "chago", 2, "STRING", "ling"),
+                       Feature("2", "juad", 1, "STRING", "orm"),
+                       Feature("3", "pastry", 1, "STRING", "kwong")}));
+      repository.NotifyFeatures(json(stored), FeatureSource::kStore);
+      const auto value = [&](const char* key) {
+        return repository.impl().Evaluate(key, {}, {}).value;
+      };
+      EXPECT_EQ(value("chago"), "ling");
+      EXPECT_EQ(value("juad"), "orm");
+      EXPECT_EQ(value("pastry"), "kwong");
+      EXPECT_EQ(repository.impl().IdsAndVersions().size(), 3);
+    } while (std::next_permutation(stored.begin(), stored.end()));
+  }
+}
+
 // With nothing to show which is out of date, the last is taken.
 TEST_F(RepositoryTest, AStoresKeyHeldTwiceWithNothingElseKnown) {
   repository_.NotifyFeatures(

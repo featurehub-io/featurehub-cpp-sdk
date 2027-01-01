@@ -18,7 +18,8 @@ namespace featurehub::internal {
 // A source that is sent the context has one at a time, so whoever needs another
 // one waits for its turn. Contexts have them in the order they were asked for,
 // and everyone who asks for the same one shares its turn: one request, and one
-// wait, which begins when the turn does.
+// wait, which begins when the turn does. But the last one the application sets
+// has the last turn.
 //
 // A turn ends once everyone in it has left. It also ends, for those still in
 // it, if a listener changes the context as the turn tells of its change, or if
@@ -155,7 +156,10 @@ class ContextTurns {
         !turns_.empty() && (turns_.front().get() == telling_ ||
                             (sets && turns_.front()->telling > 0));
     for (const auto& turn : turns_) {
-      if (turn->context == context && CanBeJoined(*turn)) return turn;
+      if (turn->context == context && CanBeJoined(*turn) &&
+          (replaces || !sets || turn == turns_.back())) {
+        return turn;
+      }
       if (replaces) break;  // the others wait for the current one
     }
     auto turn = std::shared_ptr<Turn>(new Turn(context));

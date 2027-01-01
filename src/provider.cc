@@ -311,13 +311,32 @@ class FeatureHubProvider::Core : public std::enable_shared_from_this<Core> {
     return std::unique_lock<std::timed_mutex>(attaching_mutex_,
                                               internal::kListenerPatience);
   }
-  static void CloseStores(Session& session) {
+  // Each once, though one may close the provider itself.
+  void CloseStores(Session& session) const {
     std::vector<std::shared_ptr<FeatureStore>> stores;
     {
       const std::lock_guard<std::mutex> lock(session.stores_mutex);
-      stores = session.stores;
+      stores.swap(session.stores);
     }
-    for (const auto& store : stores) store->Close();
+    for (const auto& store : stores) {
+      Try("a feature store did not close", [&store] { store->Close(); });
+    }
+  }
+  void CloseTransport(Transport& transport) const {
+    Try("the transport did not close", [&transport] { transport.Close(); });
+  }
+  // Calls the application's code, and logs what it throws.
+  template <typename Call>
+  void Try(std::string_view failed, Call call) const {
+    std::string error = "an unknown exception was thrown";
+    try {
+      call();
+      return;
+    } catch (const std::exception& e) {
+      error = e.what();
+    } catch (...) {  // logged below
+    }
+    config_.options.log(LogLevel::kError, absl::StrCat(failed, ": ", error));
   }
   // The user key of a context, "" if it has none.
   static std::string UserOf(const Attributes& context) {
@@ -449,16 +468,7 @@ class FeatureHubProvider::Core : public std::enable_shared_from_this<Core> {
       transport = session.transport.get();
     }
     if (transport == nullptr) return;
-    std::string error = "an unknown exception was thrown";
-    try {
-      call(*transport);
-      return;
-    } catch (const std::exception& e) {
-      error = e.what();
-    } catch (...) {  // logged below
-    }
-    config_.options.log(LogLevel::kError,
-                        absl::StrCat("the transport failed: ", error));
+    Try("the transport failed", [&] { call(*transport); });
   }
   void RefreshIfStale(const Session& session,
                       std::chrono::milliseconds max_wait) const {
@@ -543,11 +553,16 @@ FeatureHubProvider::Core::StartSession(const Attributes& context,
       status = store->Attach(store_target);
     } catch (...) {  // logged below
     }
-    if (!status.ok()) {
-      {
-        const std::lock_guard<std::mutex> lock(session->stores_mutex);
+    {
+      // It may have been closed meanwhile, before it was attached.
+      const std::lock_guard<std::mutex> lock(session->stores_mutex);
+      if (status.ok() && session->stores.empty()) {
+        session->stores.push_back(store);
+      } else if (!status.ok() && !session->stores.empty()) {
         session->stores.pop_back();
       }
+    }
+    if (!status.ok()) {
       config_.options.log(LogLevel::kError,
                           absl::StrCat("carrying on without a feature store: ",
                                        status.message()));
@@ -590,7 +605,7 @@ FeatureHubProvider::Core::StartSession(const Attributes& context,
     if (!closed) session->transport = std::move(transport);
   }
   if (closed) {
-    if (transport != nullptr) transport->Close();
+    if (transport != nullptr) CloseTransport(*transport);
   } else if (repository.CurrentContext().generation != generation) {
     // Whoever changed it may have found no transport to tell.
     AskTransport(*session,
@@ -681,11 +696,16 @@ absl::Status FeatureHubProvider::Core::Init(
   }
   // It goes on as it was, and asks for nothing. But if its features are a
   // store's, and its only request has failed, nothing else would ask again.
+  // That is for the context it has, and not the one given here.
   if (ready) {
-    if (config_.client_evaluated && !config_.options.transport_factory &&
+    FeatureRepository::Impl& repository = current->repository->impl();
+    if (!config_.options.transport_factory &&
         config_.target.mode != ConnectMode::kStreaming &&
-        config_.target.poll_interval.count() == 0) {
-      AskForContext(*current, context, deadline);
+        config_.target.poll_interval.count() == 0 &&
+        !repository.has_source_set()) {
+      repository.AskAgainAfter(repository.failed_polls);
+      AskTransport(*current,
+                   [](Transport& transport) { transport.ContextChanged(); });
     }
     return absl::OkStatus();
   }
@@ -817,7 +837,7 @@ void FeatureHubProvider::Core::Shutdown() {
 void FeatureHubProvider::Core::CloseSession(Session& session) {
   session.turns.Close();
   session.repository->impl().Close();
-  if (session.transport != nullptr) session.transport->Close();
+  if (session.transport != nullptr) CloseTransport(*session.transport);
   CloseStores(session);
   const Clock::time_point deadline = Clock::now() + internal::kListenerPatience;
   dispatcher_.WaitForOwnThread(deadline);
@@ -842,7 +862,10 @@ std::optional<uint64_t> FeatureHubProvider::Core::HoldContext(
   }
   if (!repository.Holds(generation)) {
     if (repository.stopped()) return std::nullopt;
-    if (changed || ask_again) {
+    if ((changed || ask_again) && config_.options.transport_factory) {
+      // One of the application's own may change the context again too.
+      turn.Telling([&] { AskTransport(session, context_changed); });
+    } else if (changed || ask_again) {
       AskTransport(session, context_changed);
     } else {
       // When polling passively, resolutions are what retries a failure.
@@ -876,12 +899,7 @@ bool FeatureHubProvider::Core::AskForContext(
   const internal::ContextTurns::Place turn =
       session.turns.Enter(ContextKey(context), true, until);
   if (!turn) return false;
-  // The newest of those who share the turn has to be asked for.
-  uint64_t before = repository.failed_polls_when_asked;
-  while (before < failed_polls &&
-         !repository.failed_polls_when_asked.compare_exchange_weak(
-             before, failed_polls)) {
-  }
+  repository.AskAgainAfter(failed_polls);
   const Clock::time_point deadline =
       until ? std::min(*until, turn.deadline()) : turn.deadline();
   if (HoldContext(session, context, turn, deadline, true, deferral)) {
