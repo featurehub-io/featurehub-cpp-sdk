@@ -81,16 +81,19 @@ class FeatureRepository::Impl
 
   // Replaces the context features are fetched for. Ready becomes Stale until
   // they arrive. Does nothing if it is the same one. Returns true if it
-  // changed.
-  bool ChangeContext(const internal::Attributes& attributes);
+  // changed. Sets `generation` to the context's.
+  bool ChangeContext(const internal::Attributes& attributes,
+                     uint64_t* generation = nullptr);
 
-  // Whether the features held are for the current context.
-  bool HoldsCurrentContext() const;
+  // Whether the features held are for the context with a generation.
+  bool Holds(uint64_t generation) const;
   bool stopped() const;  // connection failed, or environment stale
 
   // Waits for features (for the current context), or for it to be known that
-  // they will not come. Returns true if they are held.
-  bool WaitForFeatures(Clock::time_point deadline);
+  // they will not come. Returns true if they are held. With a `generation`,
+  // only that context's count: it ends if there is a newer one.
+  bool WaitForFeatures(Clock::time_point deadline,
+                       std::optional<uint64_t> generation = std::nullopt);
   // Ends every wait for good.
   void Close();
   // Once nothing brings features any more.
@@ -151,6 +154,14 @@ class FeatureRepository::Impl
     Impl& repository_;
   };
 
+  // The feature with a key, null if there is none. False if the features held
+  // are not those of the context with `generation`, where one is given.
+  bool Find(std::string_view key, std::optional<uint64_t> generation,
+            std::shared_ptr<const FeatureState>* feature) const;
+  static Evaluation Evaluate(
+      std::shared_ptr<const FeatureState> feature,
+      const internal::Attributes& context,
+      const std::vector<std::shared_ptr<ValueInterceptor>>& interceptors);
   Evaluation Evaluate(
       std::string_view key, const internal::Attributes& context,
       const std::vector<std::shared_ptr<ValueInterceptor>>& interceptors) const;
@@ -182,6 +193,14 @@ class FeatureRepository::Impl
   void KeepHeldContext() {
     if (context_.header == held_header_) held_generation_ = context_.generation;
   }
+  // Posts a call of an application's listener, unless it is removed by then.
+  template <typename Listener, typename... Args>
+  void PostTo(int id, const Listener& listener, Args... args) {
+    dispatcher_.Post([this, id, listener = Listener(listener), args...] {
+      if (IsListening(id)) listener(args...);
+    });
+  }
+  bool IsListening(int id) const;
   void PostConnectionEvent(ConnectionEvent event);
   void PostFeaturesChanged(std::vector<std::string> keys);
 

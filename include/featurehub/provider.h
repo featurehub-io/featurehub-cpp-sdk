@@ -45,7 +45,8 @@ struct ProviderOptions {
 
   // How long initialisation waits for the first features, and a resolution
   // for the features of a new context (with a server-evaluated key) or for a
-  // passive refresh.
+  // passive refresh. One context's features are fetched at a time, each with a
+  // wait of its own, so a resolution can take longer if another's come first.
   std::chrono::milliseconds wait_for_ready = std::chrono::seconds(10);
 
   // Sent with every request to FeatureHub.
@@ -157,7 +158,10 @@ class FeatureHubProvider : public openfeature::FeatureProvider {
 
   // OpenFeature's C++ SDK does not have provider events yet, so the provider
   // offers its own. Listeners are called one at a time, in order, on the
-  // SDK's threads: they should return quickly.
+  // SDK's threads: they should return quickly. With a server-evaluated key, one
+  // must not wait for a flag to be resolved for another context: that may be
+  // waiting for the listener. Once removed, one is not called again, and it can
+  // remove itself.
   int AddEventListener(EventListener listener);
   void RemoveEventListener(int id);
 

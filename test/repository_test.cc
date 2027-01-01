@@ -33,6 +33,10 @@ class RepositoryTest : public ::testing::Test {
     return repository_.impl().Evaluate(key, {}, {}).feature != nullptr;
   }
   // Always the same user, whose own attribute changes.
+  bool HoldsCurrentContext() {
+    return repository_.impl().Holds(repository_.CurrentContext().generation);
+  }
+
   void ChangeContext(const std::string& snack) {
     repository_.impl().ChangeContext(
         {{"userkey", {false, {"ling"}}}, {"snack", {false, {snack}}}});
@@ -279,6 +283,39 @@ TEST_F(RepositoryTest, AStoresKeyHeldTwice) {
     EXPECT_EQ(value("c"), "pastry");
     EXPECT_EQ(repository.impl().IdsAndVersions().size(), 2);
   }
+}
+
+// Conformance renamed-feature-store: a feature whose key a kept one has is
+// ignored, but it is in the store's set, so a copy held under another key stays.
+TEST_F(RepositoryTest, AnIgnoredFeatureOfAStoresIsNotRemoved) {
+  const json old = Feature("1", "uni", 1, "STRING", "uni");
+  const json moved = Feature("2", "chago", 2, "STRING", "fiona");
+  const json third = Feature("3", "chago", 1, "STRING", "tofu");
+  for (const json& stored :
+       {json::array({old, moved}), json::array({moved, old}),
+        json::array({old, moved, third}), json::array({third, old, moved})}) {
+    SCOPED_TRACE(stored);
+    FeatureRepository repository;
+    repository.NotifyFeatures(
+        json::array({Feature("1", "chago", 2, "STRING", "ling"),
+                     Feature("2", "juad", 1, "STRING", "orm")}));
+    repository.NotifyFeatures(stored, FeatureSource::kStore);
+    const auto value = [&](const char* key) {
+      return repository.impl().Evaluate(key, {}, {}).value;
+    };
+    EXPECT_EQ(value("chago"), "ling");
+    EXPECT_EQ(value("juad"), "orm");
+    EXPECT_EQ(repository.impl().IdsAndVersions().size(), 2);
+  }
+}
+
+// With nothing to show which is out of date, the last is taken.
+TEST_F(RepositoryTest, AStoresKeyHeldTwiceWithNothingElseKnown) {
+  repository_.NotifyFeatures(
+      json::array({Feature("1", "kwong", 5, "STRING", "uni"),
+                   Feature("2", "kwong", 1, "STRING", "tofu")}),
+      FeatureSource::kStore);
+  EXPECT_EQ(Value("kwong"), "tofu");
 }
 
 // Every set that a store can have from before some of the features held were
@@ -650,7 +687,7 @@ TEST_F(RepositoryTest, FailureDuringAContextChangeKeepsTheOldFeatures) {
   EXPECT_THAT(readiness_, ElementsAre(Readiness::kReady, Readiness::kStale));
   EXPECT_TRUE(repository_.connection_failed());
   EXPECT_EQ(Value("ling"), "uni");
-  EXPECT_FALSE(repository_.impl().HoldsCurrentContext());
+  EXPECT_FALSE(HoldsCurrentContext());
   // A later full set is applied, but it stays stale.
   repository_.NotifyFeatures(json::array({Feature("1", "ling", 2, "STRING", "tofu")}));
   EXPECT_EQ(repository_.readiness(), Readiness::kStale);
@@ -662,13 +699,13 @@ TEST_F(RepositoryTest, ChangingBackToTheHeldContextAsItStops) {
   repository_.NotifyFeatures(json::array({Feature("1", "f", 1, "STRING", "uni")}));
   ChangeContext("mango");
   ChangeContext("char-siu");
-  EXPECT_FALSE(repository_.impl().HoldsCurrentContext());
+  EXPECT_FALSE(HoldsCurrentContext());
   repository_.NotifyFailure("rejected");
-  EXPECT_TRUE(repository_.impl().HoldsCurrentContext());
+  EXPECT_TRUE(HoldsCurrentContext());
   ChangeContext("mango");
-  EXPECT_FALSE(repository_.impl().HoldsCurrentContext());
+  EXPECT_FALSE(HoldsCurrentContext());
   ChangeContext("char-siu");
-  EXPECT_TRUE(repository_.impl().HoldsCurrentContext());
+  EXPECT_TRUE(HoldsCurrentContext());
 }
 
 TEST_F(RepositoryTest, IgnoresFeaturesForAnEarlierContext) {

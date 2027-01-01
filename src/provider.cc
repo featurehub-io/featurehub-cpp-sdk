@@ -18,6 +18,7 @@
 #include "src/polling_transport.h"
 #include "src/repository_impl.h"
 #include "src/streaming_transport.h"
+#include "src/turns.h"
 
 namespace featurehub {
 namespace {
@@ -247,6 +248,7 @@ class FeatureHubProvider::Core : public std::enable_shared_from_this<Core> {
  private:
   // From one Init to its Shutdown. A provider can be registered again.
   struct Session {
+    explicit Session(Clock::duration wait) : turns(wait) {}
     uint64_t number = 0;  // 1 for a provider's first
     std::shared_ptr<FeatureRepository> repository;
     std::unique_ptr<Transport> transport;
@@ -256,13 +258,8 @@ class FeatureHubProvider::Core : public std::enable_shared_from_this<Core> {
     // provider's.
     std::mutex stores_mutex;
     std::vector<std::shared_ptr<FeatureStore>> stores;
-    // Held by a resolution with a source that is sent the context: there is
-    // one context at a time.
-    std::timed_mutex context_mutex;
-    // With that lock: how often SetContext, or a listener that a change was
-    // being told to, has changed the context. A call that it happens to while
-    // it tells listeners does not go back to its own.
-    uint64_t replacements = 0;
+    // For a source that is sent the context.
+    internal::ContextTurns turns;
 
     enum class Phase { kInitialising, kTimedOut, kReady, kFatal, kClosed };
     // Guarded by the Core's mutex.
@@ -371,22 +368,25 @@ class FeatureHubProvider::Core : public std::enable_shared_from_this<Core> {
 
   // Called with the lock held; Drain is called once it is released. What still
   // waits when the session has been replaced is dropped: it would be taken for
-  // the new one's.
+  // the new one's. So is what waits for a listener that has been removed.
   template <typename Listener, typename Event>
-  void Post(const Session& session, Listener listener, Event event) {
-    dispatcher_.Post([this, number = session.number,
+  void Post(const Session& session, int id, Listener listener, Event event) {
+    dispatcher_.Post([this, id, number = session.number,
                       listener = std::move(listener),
                       event = std::move(event)] {
       {
         const std::lock_guard<std::mutex> lock(mutex_);
-        if (number != sessions_) return;
+        if (number != sessions_ || (event_listeners_.count(id) == 0 &&
+                                    connection_listeners_.count(id) == 0)) {
+          return;
+        }
       }
       listener(event);
     });
   }
   void PostEvent(const Session& session, const ProviderEvent& event) {
     for (const auto& [id, listener] : event_listeners_) {
-      Post(session, listener, event);
+      Post(session, id, listener, event);
     }
   }
   void PostReady(Session& session) {
@@ -419,19 +419,25 @@ class FeatureHubProvider::Core : public std::enable_shared_from_this<Core> {
     });
   }
 
-  // Called with `lock` on the session's context_mutex, and `deferral` on its
-  // repository. Makes `context` the source's, and waits for its features.
-  // False if they are not held by the deadline, or cannot be. The lock is
-  // released while listeners are told of the change.
-  bool HoldContext(Session& session, const Attributes& context,
-                   Clock::time_point deadline, bool ask_again,
-                   std::unique_lock<std::timed_mutex>& lock,
-                   FeatureRepository::Impl::Deferral& deferral) const;
+  // What tells a source's contexts apart.
+  static std::string ContextKey(const Attributes& context) {
+    return internal::ContextHeader(internal::WireAttributes(context));
+  }
 
-  // The same for a context the application asks for: a request for it that
+  // Called in the context's `turn`, with a `deferral` on the repository. Makes
+  // it the source's context, and waits for its features. Returns its
+  // generation, or nothing if they are not held by the deadline, or cannot be.
+  // Others may have changed the context again by then.
+  std::optional<uint64_t> HoldContext(
+      Session& session, const Attributes& context,
+      const internal::ContextTurns::Place& turn, Clock::time_point deadline,
+      bool ask_again, FeatureRepository::Impl::Deferral& deferral) const;
+
+  // Waits for the turn of a context the application asks for, and for its
+  // features, for wait_for_ready from then or `until`. A request for it that
   // failed is made again.
   bool AskForContext(Session& session, const Attributes& context,
-                     Clock::time_point deadline) const;
+                     std::optional<Clock::time_point> until) const;
 
   // Calls the session's transport, if it has one yet. A custom one can throw:
   // that is logged, and the features held are used.
@@ -482,7 +488,7 @@ class FeatureHubProvider::Core : public std::enable_shared_from_this<Core> {
 absl::StatusOr<std::shared_ptr<FeatureHubProvider::Core::Session>>
 FeatureHubProvider::Core::StartSession(const Attributes& context,
                                        Clock::time_point deadline) {
-  auto session = std::make_shared<Session>();
+  auto session = std::make_shared<Session>(config_.options.wait_for_ready);
   session->repository = std::make_shared<FeatureRepository>();
   FeatureRepository& repository = *session->repository;
   repository.impl().SetLog(config_.options.log);
@@ -768,7 +774,7 @@ void FeatureHubProvider::Core::OnConnectionEvent(
     const std::lock_guard<std::mutex> lock(mutex_);
     if (session->phase == Session::Phase::kClosed) return;
     for (const auto& [id, listener] : connection_listeners_) {
-      Post(*session, listener, event);
+      Post(*session, id, listener, event);
     }
     // Before the provider is ready, PostReady does this.
     if (session->phase == Session::Phase::kReady) PostStale(*session);
@@ -784,10 +790,10 @@ int FeatureHubProvider::Core::AddConnectionEventListener(
     if (session_ != nullptr) {
       const FeatureRepository& repository = *session_->repository;
       if (repository.connection_failed()) {
-        Post(*session_, listener, ConnectionEvent::kConnectionFailed);
+        Post(*session_, id, listener, ConnectionEvent::kConnectionFailed);
       }
       if (repository.environment_stale()) {
-        Post(*session_, listener, ConnectionEvent::kEnvironmentStale);
+        Post(*session_, id, listener, ConnectionEvent::kEnvironmentStale);
       }
     }
     connection_listeners_[id] = std::move(listener);
@@ -809,6 +815,7 @@ void FeatureHubProvider::Core::Shutdown() {
 }
 
 void FeatureHubProvider::Core::CloseSession(Session& session) {
+  session.turns.Close();
   session.repository->impl().Close();
   if (session.transport != nullptr) session.transport->Close();
   CloseStores(session);
@@ -817,73 +824,74 @@ void FeatureHubProvider::Core::CloseSession(Session& session) {
   session.repository->impl().WaitForListeners(deadline);
 }
 
-bool FeatureHubProvider::Core::HoldContext(Session& session,
-                                           const Attributes& context,
-                                           Clock::time_point deadline,
-                                           bool ask_again,
-                                           std::unique_lock<std::timed_mutex>& lock,
-                                           FeatureRepository::Impl::Deferral&
-                                               deferral) const {
+std::optional<uint64_t> FeatureHubProvider::Core::HoldContext(
+    Session& session, const Attributes& context,
+    const internal::ContextTurns::Place& turn, Clock::time_point deadline,
+    bool ask_again, FeatureRepository::Impl::Deferral& deferral) const {
   FeatureRepository::Impl& repository = session.repository->impl();
   const auto context_changed = [](Transport& transport) {
     transport.ContextChanged();
   };
   const Waiting waiting(session);
-  // Whose listeners this thread is telling.
-  static thread_local const Session* telling = nullptr;
-  const bool is_set = ask_again;  // not by a resolution
-  bool replaced = false;
-  for (bool asked = false;; ask_again = false) {
-    const bool changed = !replaced && repository.ChangeContext(context);
-    if (changed && (is_set || telling == &session)) ++session.replacements;
-    if (repository.HoldsCurrentContext()) {
-      // They may be a store's, and the source's request have failed.
-      if (ask_again && !repository.stopped() &&
-          !repository.HasSourceAnswered()) {
-        AskTransport(session, context_changed);
-      }
-      return true;
-    }
-    if (repository.stopped()) return false;
+  uint64_t generation = 0;
+  bool changed = false;
+  if (!turn.IfCurrent([&] {
+        changed = repository.ChangeContext(context, &generation);
+      })) {
+    return std::nullopt;
+  }
+  if (!repository.Holds(generation)) {
+    if (repository.stopped()) return std::nullopt;
     if (changed || ask_again) {
       AskTransport(session, context_changed);
-      asked = true;
-    } else if (!asked) {
+    } else {
       // When polling passively, resolutions are what retries a failure.
       RefreshIfStale(session, std::chrono::milliseconds(0));
       // Init has waited for the first context's: only a change is waited for.
       if (session.repository->readiness() == Readiness::kNotReady &&
-          session.repository->CurrentContext().generation ==
-              session.first_generation) {
-        return false;
+          generation == session.first_generation) {
+        return std::nullopt;
       }
     }
-    if (!deferral.HasWaiting()) return repository.WaitForFeatures(deadline);
     // Listeners are told now, rather than once the features are here. One may
-    // change the context again: that is the one to wait for then, though a
-    // resolution never uses another context's features. A resolution on another
-    // thread may do so too, but this one then changes it back.
-    const uint64_t replacements = session.replacements;
-    const Session* const was_telling = std::exchange(telling, &session);
-    lock.unlock();
-    deferral.Tell();
-    telling = was_telling;
-    if (!lock.try_lock_until(deadline)) return false;
-    replaced = replaced || session.replacements != replacements;
-    if (replaced && !is_set) return false;
+    // change the context again, which ends this turn.
+    if (deferral.HasWaiting()) {
+      turn.Telling([&deferral] { deferral.Tell(); });
+    }
+    if (!repository.WaitForFeatures(deadline, generation)) return std::nullopt;
+  } else if (ask_again && !repository.stopped() &&
+             !repository.HasSourceAnswered()) {
+    // They may be a store's, and the source's request have failed.
+    AskTransport(session, context_changed);
   }
+  return generation;
 }
 
-bool FeatureHubProvider::Core::AskForContext(Session& session,
-                                             const Attributes& context,
-                                             Clock::time_point deadline) const {
+bool FeatureHubProvider::Core::AskForContext(
+    Session& session, const Attributes& context,
+    std::optional<Clock::time_point> until) const {
   FeatureRepository::Impl& repository = session.repository->impl();
   const uint64_t failed_polls = repository.failed_polls;
   FeatureRepository::Impl::Deferral deferral(repository);
-  std::unique_lock<std::timed_mutex> lock(session.context_mutex, deadline);
-  if (!lock.owns_lock()) return false;
-  repository.failed_polls_when_asked = failed_polls;
-  return HoldContext(session, context, deadline, true, lock, deferral);
+  const internal::ContextTurns::Place turn =
+      session.turns.Enter(ContextKey(context), true, until);
+  if (!turn) return false;
+  // The newest of those who share the turn has to be asked for.
+  uint64_t before = repository.failed_polls_when_asked;
+  while (before < failed_polls &&
+         !repository.failed_polls_when_asked.compare_exchange_weak(
+             before, failed_polls)) {
+  }
+  const Clock::time_point deadline =
+      until ? std::min(*until, turn.deadline()) : turn.deadline();
+  if (HoldContext(session, context, turn, deadline, true, deferral)) {
+    turn.Held(deadline);
+    return true;
+  }
+  // A listener has changed it again: that is the one to wait for.
+  if (turn.ended()) return repository.WaitForFeatures(deadline);
+  turn.Failed();
+  return false;
 }
 
 absl::Status FeatureHubProvider::Core::SetContext(
@@ -902,9 +910,7 @@ absl::Status FeatureHubProvider::Core::SetContext(
   if (!IsTheUser(*session, *context)) {
     return absl::InvalidArgumentError(kAnotherUser);
   }
-  const Clock::time_point deadline =
-      Clock::now() + config_.options.wait_for_ready;
-  if (AskForContext(*session, *context, deadline)) return absl::OkStatus();
+  if (AskForContext(*session, *context, std::nullopt)) return absl::OkStatus();
   return absl::DeadlineExceededError(
       "the context's features have not arrived");
 }
@@ -953,35 +959,39 @@ std::unique_ptr<ResolutionDetails<T>> FeatureHubProvider::Core::Resolve(
                           std::string(context.status().message()));
     }
 
-    const Clock::time_point deadline =
-        Clock::now() + config_.options.wait_for_ready;
-    std::optional<Evaluation> evaluation;
+    std::shared_ptr<const FeatureState> feature;
     {
-      // Listeners are told once the lock is released.
+      // Listeners are told once the turn is over.
       FeatureRepository::Impl::Deferral deferral(repository.impl());
-      std::unique_lock<std::timed_mutex> one_context;
-      bool held = true;
-      if (!config_.client_evaluated) {
-        one_context = std::unique_lock<std::timed_mutex>(session->context_mutex,
-                                                         deadline);
-        held = one_context.owns_lock() &&
-               HoldContext(*session, *context, deadline, false, one_context,
-                           deferral);
+      const internal::ContextTurns::Place turn =
+          config_.client_evaluated
+              ? internal::ContextTurns::Place()
+              : session->turns.Enter(ContextKey(*context), false, std::nullopt);
+      const Clock::time_point deadline =
+          Clock::now() + config_.options.wait_for_ready;
+      std::optional<uint64_t> generation;
+      if (turn) {
+        generation = HoldContext(*session, *context, turn, turn.deadline(),
+                                 false, deferral);
+        generation ? turn.Held(deadline) : turn.Failed();
       }
-      if (held) {
-        RefreshIfStale(
-            *session,
-            std::max(std::chrono::milliseconds(0),
-                     std::chrono::duration_cast<std::chrono::milliseconds>(
-                         deadline - Clock::now())));
-        evaluation = repository.impl().Evaluate(flag, *context,
-                                                config_.options.interceptors);
+      if (!config_.client_evaluated && !generation) {
+        return not_ready("the features for this context have not arrived");
+      }
+      RefreshIfStale(
+          *session,
+          std::max(std::chrono::milliseconds(0),
+                   std::chrono::duration_cast<std::chrono::milliseconds>(
+                       deadline - Clock::now())));
+      if (!repository.impl().Find(flag, generation, &feature)) {
+        return not_ready("the context was changed before this could be read");
       }
     }
-    if (!evaluation) {
-      return not_ready("the features for this context have not arrived");
-    }
-    return ResolveFromEvaluation(flag, std::move(default_value), *evaluation);
+    // An interceptor may use the provider too.
+    return ResolveFromEvaluation(
+        flag, std::move(default_value),
+        FeatureRepository::Impl::Evaluate(std::move(feature), *context,
+                                          config_.options.interceptors));
   } catch (const std::exception& e) {
     return ErrorDetails(std::move(default_value), ErrorCode::kGeneral,
                         e.what());

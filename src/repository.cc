@@ -93,21 +93,33 @@ void FeatureRepository::Impl::SetReadiness(Readiness readiness) {
   readiness_ = readiness;
   ++readiness_changes_;
   // One that changes again before a listener's turn comes is not told to it.
-  const auto post = [&](internal::Dispatcher& dispatcher,
-                        const ReadinessListener& listener) {
-    dispatcher.Post(
-        [this, listener, readiness, change = readiness_changes_] {
-          {
-            const std::lock_guard<std::mutex> lock(mutex_);
-            if (change != readiness_changes_) return;
-          }
-          listener(readiness);
-        });
+  const auto if_still_so = [this, change = readiness_changes_](
+                               const ReadinessListener& listener) {
+    return [this, change, listener = ReadinessListener(listener)](
+               Readiness readiness) {
+      {
+        const std::lock_guard<std::mutex> lock(mutex_);
+        if (change != readiness_changes_) return;
+      }
+      listener(readiness);
+    };
   };
-  if (provider_.readiness) post(provider_dispatcher_, provider_.readiness);
-  for (const auto& [id, listener] : readiness_listeners_) {
-    post(dispatcher_, listener);
+  if (provider_.readiness) {
+    provider_dispatcher_.Post(
+        [tell = if_still_so(provider_.readiness), readiness] {
+          tell(readiness);
+        });
   }
+  for (const auto& [id, listener] : readiness_listeners_) {
+    PostTo(id, if_still_so(listener), readiness);
+  }
+}
+
+bool FeatureRepository::Impl::IsListening(int id) const {
+  const std::lock_guard<std::mutex> lock(mutex_);
+  return readiness_listeners_.count(id) + connection_listeners_.count(id) +
+             features_listeners_.count(id) >
+         0;
 }
 
 void FeatureRepository::Impl::PostConnectionEvent(ConnectionEvent event) {
@@ -115,7 +127,7 @@ void FeatureRepository::Impl::PostConnectionEvent(ConnectionEvent event) {
     provider_dispatcher_.Post([this, event] { provider_.connection(event); });
   }
   for (const auto& [id, listener] : connection_listeners_) {
-    dispatcher_.Post([listener = listener, event] { listener(event); });
+    PostTo(id, listener, event);
   }
 }
 
@@ -126,20 +138,22 @@ void FeatureRepository::Impl::PostFeaturesChanged(
     provider_dispatcher_.Post([this, keys] { provider_.features(keys); });
   }
   for (const auto& [id, listener] : features_listeners_) {
-    dispatcher_.Post([listener = listener, keys] { listener(keys); });
+    PostTo(id, listener, keys);
   }
 }
 
 bool FeatureRepository::Impl::ChangeContext(
-    const internal::Attributes& attributes) {
+    const internal::Attributes& attributes, uint64_t* generation) {
   SourceContext context;
   context.attributes = internal::WireAttributes(attributes);
   context.header = internal::ContextHeader(context.attributes);
   context.sha = internal::ContextSha(context.header);
   {
     const std::lock_guard<std::mutex> lock(mutex_);
-    if (context.header == context_.header) return false;
-    context.generation = context_.generation + 1;
+    const bool same = context.header == context_.header;
+    context.generation = context_.generation + (same ? 0 : 1);
+    if (generation != nullptr) *generation = context.generation;
+    if (same) return false;
     context_ = std::move(context);
     if (StoppedLocked()) {
       // Nothing can be fetched any more: the features held still serve their
@@ -154,13 +168,14 @@ bool FeatureRepository::Impl::ChangeContext(
       SetReadiness(Readiness::kStale);
     }
   }
+  changed_.notify_all();  // for who waits for the earlier one's
   Drain();
   return true;
 }
 
-bool FeatureRepository::Impl::HoldsCurrentContext() const {
+bool FeatureRepository::Impl::Holds(uint64_t generation) const {
   const std::lock_guard<std::mutex> lock(mutex_);
-  return received_features_ && held_generation_ == context_.generation;
+  return received_features_ && held_generation_ == generation;
 }
 
 bool FeatureRepository::Impl::stopped() const {
@@ -168,13 +183,15 @@ bool FeatureRepository::Impl::stopped() const {
   return StoppedLocked();
 }
 
-bool FeatureRepository::Impl::WaitForFeatures(Clock::time_point deadline) {
+bool FeatureRepository::Impl::WaitForFeatures(
+    Clock::time_point deadline, std::optional<uint64_t> generation) {
   std::unique_lock<std::mutex> lock(mutex_);
-  const auto held = [this] {
-    return received_features_ && held_generation_ == context_.generation;
+  const auto held = [this, &generation] {
+    return received_features_ &&
+           held_generation_ == generation.value_or(context_.generation);
   };
-  changed_.wait_until(lock, deadline, [this, &held] {
-    return held() || StoppedLocked() || GaveUpLocked() || closed_;
+  changed_.wait_until(lock, deadline, [this, &held, &generation] {
+    return held() || Superseded(generation) || StoppedLocked() || GaveUpLocked() || closed_;
   });
   return held() && !closed_;
 }
@@ -218,13 +235,28 @@ void FeatureRepository::Impl::Close() {
 Evaluation FeatureRepository::Impl::Evaluate(
     std::string_view key, const internal::Attributes& context,
     const std::vector<std::shared_ptr<ValueInterceptor>>& interceptors) const {
+  std::shared_ptr<const FeatureState> feature;
+  Find(key, std::nullopt, &feature);
+  return Evaluate(std::move(feature), context, interceptors);
+}
+
+bool FeatureRepository::Impl::Find(
+    std::string_view key, std::optional<uint64_t> generation,
+    std::shared_ptr<const FeatureState>* feature) const {
+  const std::lock_guard<std::mutex> lock(mutex_);
+  if (generation && *generation != held_generation_) return false;
+  const auto it = features_.find(key);
+  if (it != features_.end()) *feature = it->second;
+  return true;
+}
+
+Evaluation FeatureRepository::Impl::Evaluate(
+    std::shared_ptr<const FeatureState> found,
+    const internal::Attributes& context,
+    const std::vector<std::shared_ptr<ValueInterceptor>>& interceptors) {
   Evaluation result;
-  {
-    const std::lock_guard<std::mutex> lock(mutex_);
-    const auto it = features_.find(key);
-    if (it == features_.end()) return result;
-    result.feature = it->second;
-  }
+  if (found == nullptr) return result;
+  result.feature = std::move(found);
   const FeatureState& feature = *result.feature;
   for (const auto& interceptor : interceptors) {
     if (interceptor == nullptr ||
@@ -335,7 +367,12 @@ FeatureRepository::Impl::Features FeatureRepository::Impl::MergeStored(
     if (!kept_ids.empty()) {
       incoming.clear();
       for (const FeatureState& copy : stored) {
-        if (kept_ids.count(copy.id) == 0) incoming[copy.key] = copy;
+        if (kept_ids.count(copy.id) > 0) continue;
+        incoming[copy.key] = copy;
+        // Ignored, as a kept one has its key, but in the store's set.
+        if (updated.count(copy.key) > 0) {
+          kept.push_back(FindId(features_, copy.id));
+        }
       }
     }
     // One with the same version and another type is out of date too.
@@ -660,12 +697,10 @@ int FeatureRepository::AddConnectionEventListener(
     id = r.next_listener_++;
     // An event that has happened is not told again: tell this one now.
     if (r.connection_failed_) {
-      r.dispatcher_.Post(
-          [listener] { listener(ConnectionEvent::kConnectionFailed); });
+      r.PostTo(id, listener, ConnectionEvent::kConnectionFailed);
     }
     if (r.environment_stale_) {
-      r.dispatcher_.Post(
-          [listener] { listener(ConnectionEvent::kEnvironmentStale); });
+      r.PostTo(id, listener, ConnectionEvent::kEnvironmentStale);
     }
     r.connection_listeners_[id] = std::move(listener);
   }

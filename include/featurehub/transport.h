@@ -57,7 +57,9 @@ struct TransportTarget {
 };
 
 // Moves features from a source into the repository. The SDK has transports for
-// FeatureHub; supply a TransportFactory to use another source.
+// FeatureHub; supply a TransportFactory to use another source. Notify the
+// repository with FeatureSource::kFeatureHub, which is the default, and not
+// kStore: a store's features are not the source's answer.
 //
 // No method may block, except RefreshIfStale for at most `max_wait`, and
 // Close.

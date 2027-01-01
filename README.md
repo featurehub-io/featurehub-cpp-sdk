@@ -135,6 +135,11 @@ fetches and waits for them too. All this is for a server-evaluated key: with a
 client-evaluated one, each flag is evaluated for the context it is read with, and
 `SetContext` does nothing.
 
+The provider fetches the features for one set of attributes at a time, in the order
+they were asked for, and waits up to `wait_for_ready` for each. So reading a flag, or
+`SetContext`, can take longer than `wait_for_ready` if other attributes are being
+fetched first. Starting the provider never does.
+
 ## Streaming or polling
 
 The provider streams by default, so changes arrive within moments. To poll:
@@ -221,7 +226,7 @@ key. A server-evaluated key is for [one user](#which-api-key).
 
 | Error code | Meaning |
 |---|---|
-| `PROVIDER_NOT_READY` | No features yet, or not yet for this context. |
+| `PROVIDER_NOT_READY` | No features yet, or not yet for this context. Also if a listener changed the context before the flag could be read. |
 | `PROVIDER_FATAL` | FeatureHub rejected the connection before any features arrived. |
 | `FLAG_NOT_FOUND` | There is no such feature. |
 | `TYPE_MISMATCH` | The feature is of another type, or an integer was asked for and the number is not whole. |
@@ -261,7 +266,11 @@ without a `kConfigurationChanged`.
 
 A listener can read flags, call `SetContext`, or shut the provider down and register
 it again, itself or by waiting for another thread. Your other listeners wait for it,
-but the provider still follows its connection.
+but the provider still follows its connection. With a server-evaluated key, a
+listener must not wait for a flag to be read with other attributes, on its own
+thread or another: it can be called while the attributes are being changed, and that
+read waits for the change to finish. It can start such a read.
+Once you remove a listener, it is not called again. It can remove itself.
 Shutting down waits up to a second for a listener that is still running.
 
 A `log` handler must not wait for another thread that uses the provider: the SDK can
@@ -372,7 +381,8 @@ A `FeatureStore` (`featurehub/store.h`) gives the provider features before it
 connects. It must notify them with `FeatureSource::kStore`: without that, they
 are taken for FeatureHub's. A `transport_factory` (`featurehub/transport.h`) replaces the
 connection altogether: a `Transport` gives the features it receives to the
-`FeatureRepository`. If `send_context` is set, it should also give the
+`FeatureRepository`. It must not use `FeatureSource::kStore`, or they are not taken
+for your source's answer. If `send_context` is set, it should also give the
 `generation` of the context they were fetched for. Features or failures that
 arrive after the context has changed are then ignored. Otherwise they would be
 taken for the new context's.
