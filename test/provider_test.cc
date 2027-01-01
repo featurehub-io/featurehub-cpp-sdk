@@ -189,7 +189,7 @@ TEST_F(ResolutionTest, ReasonsAndVariants) {
 TEST_F(ResolutionTest, Metadata) {
   json feature = Feature("1", "kwong", 4, "STRING", "pastry");
   feature["fp"] = {{"shop", "omu&co"}, {"featureVersion", "99"}};
-  Start({feature});
+  Start(json::array({feature}));
   const openfeature::FlagMetadata metadata = {};
   auto data = client_->GetStringDetails("kwong", "").GetFlagMetadata().data;
   EXPECT_EQ(data.size(), 3);

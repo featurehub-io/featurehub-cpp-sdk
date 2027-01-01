@@ -8,6 +8,7 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <csignal>
 #include <cstdlib>
 #include <ctime>
@@ -132,19 +133,20 @@ std::vector<Request> TestServer::requests() const {
 }
 
 void TestServer::Accept() {
+  int connections = 0;
   while (!stopping_) {
     pollfd waiting{listener_, POLLIN, 0};
     if (::poll(&waiting, 1, 20) <= 0) continue;
     const int socket = ::accept(listener_, nullptr, nullptr);
     if (socket < 0) continue;
-    threads_.emplace_back([this, socket] {
-      Serve(socket);
+    threads_.emplace_back([this, socket, connection = ++connections] {
+      Serve(socket, connection);
       ::close(socket);
     });
   }
 }
 
-void TestServer::Serve(int socket) {
+void TestServer::Serve(int socket, int connection) {
   std::string in;
   size_t head = std::string::npos;
   size_t length = 0;
@@ -183,7 +185,14 @@ void TestServer::Serve(int socket) {
   int number = 0;
   {
     const std::lock_guard<std::mutex> lock(mutex_);
-    requests_.push_back(request);
+    // A client may have given up an earlier one that is only read now.
+    request.connection = connection;
+    requests_.insert(
+        std::upper_bound(requests_.begin(), requests_.end(), request,
+                         [](const Request& a, const Request& b) {
+                           return a.connection < b.connection;
+                         }),
+        request);
     number = static_cast<int>(requests_.size());
   }
   Reply reply(this, socket);
