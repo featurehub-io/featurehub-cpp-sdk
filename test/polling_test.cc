@@ -578,7 +578,12 @@ TEST(Polling, QuickContextChangesAreOneRequestForEach) {
     for (std::thread& thread : threads) {
       if (thread.joinable()) thread.join();
     }
-    EXPECT_EQ(server.request_count(), 6);
+    if (at_once) {  // one replaced at once need not be asked for
+      EXPECT_LE(server.request_count(), 6);
+      EXPECT_GE(server.request_count(), 2);
+    } else {
+      EXPECT_EQ(server.request_count(), 6);
+    }
     EXPECT_EQ(MostForOneContext(server), 1);
   }
 }
@@ -658,6 +663,93 @@ TEST(Polling, InitialisingAgainAfterAFailureAsksAgain) {
       // It is running now, and asks for nothing.
       EXPECT_TRUE(provider->Init(User("ling")).ok());
       EXPECT_EQ(server.request_count(), 3);
+    }
+  }
+}
+
+// The same when a store's features have made it ready.
+TEST(Polling, InitialisingAgainWithAStoresFeaturesAsksAgain) {
+  struct Store : FeatureStore {
+    absl::Status Attach(const FeatureStoreTarget& target) override {
+      target.repository->NotifyFeatures(
+          json::array({Feature("1", "kwong", 0, "STRING", "stored")}),
+          FeatureSource::kStore);
+      return absl::OkStatus();
+    }
+  };
+  for (const ConnectMode mode :
+       {ConnectMode::kActivePolling, ConnectMode::kPassivePolling}) {
+    SCOPED_TRACE(static_cast<int>(mode));
+    TestServer server([](const Request&, int n, Reply& r) {
+      n < 3 ? r.Send(503) : r.Send(200, kPastry);
+    });
+    ProviderOptions options = PollingOptions(server, 0ms, kClientKey, mode);
+    options.stores = {std::make_shared<Store>()};
+    const auto provider = Make(options);
+    for (int requests = 1; requests <= 5; ++requests) {
+      ASSERT_TRUE(provider->Init(User("ling")).ok());
+      std::this_thread::sleep_for(100ms);
+      EXPECT_EQ(server.request_count(), std::min(requests, 3));
+      EXPECT_EQ(Read(*provider, "kwong", User("ling")),
+                requests < 3 ? "stored" : "pastry");
+    }
+  }
+}
+
+// Conformance polling-zero-interval, with a server-evaluated key: what has to
+// have succeeded is a request of the connection in use, and the new request has
+// the user's current plan, whatever the provider is initialised with.
+TEST(Polling, InitialisingARunningUsersProviderAgain) {
+  struct Store : FeatureStore {
+    absl::Status Attach(const FeatureStoreTarget& target) override {
+      target.repository->NotifyFeatures(
+          json::array({Feature("1", "who", 0, "STRING", "stored")}),
+          FeatureSource::kStore);
+      return absl::OkStatus();
+    }
+  };
+  const auto asked = [](const TestServer& server) {
+    std::this_thread::sleep_for(100ms);
+    std::vector<std::string> contexts;
+    for (const Request& request : server.requests()) {
+      contexts.push_back(request.Header("x-featurehub"));
+    }
+    return contexts;
+  };
+  const std::string free = SnackHeader("free");
+  const std::string paid = SnackHeader("paid");
+  for (const ConnectMode mode :
+       {ConnectMode::kActivePolling, ConnectMode::kPassivePolling}) {
+    for (const auto& again : {openfeature::EvaluationContext::Builder().Build(),
+                              User("ling"), Eating("gold")}) {
+      SCOPED_TRACE(static_cast<int>(mode));
+      std::atomic<bool> fails{false};
+      TestServer server([&](const Request& request, int, Reply& r) {
+        fails ? r.Send(503) : r.Send(200, WhoBody(request));
+      });
+      ProviderOptions options = PollingOptions(server, 0ms, kServerKey, mode);
+      options.stores = {std::make_shared<Store>()};
+      options.wait_for_ready = 1s;
+      const auto provider = Make(options);
+      ASSERT_TRUE(provider->Init(Eating("free")).ok());
+      EXPECT_EQ(asked(server), (std::vector<std::string>{free}));
+      ASSERT_TRUE(provider->Shutdown().ok());
+      fails = true;
+      ASSERT_TRUE(provider->Init(Eating("free")).ok());
+      EXPECT_EQ(asked(server), (std::vector<std::string>{free, free}));
+      fails = false;
+      EXPECT_TRUE(provider->Init(again).ok());
+      EXPECT_EQ(asked(server), (std::vector<std::string>{free, free, free}));
+      EXPECT_EQ(Read(*provider, "who", Eating("free")), free);
+      EXPECT_TRUE(provider->Init(again).ok());
+      EXPECT_EQ(asked(server).size(), 3);
+      // A request has succeeded, so one that fails later is not made again.
+      fails = true;
+      EXPECT_FALSE(provider->SetContext(Eating("paid")).ok());
+      fails = false;
+      EXPECT_TRUE(provider->Init(again).ok());
+      EXPECT_EQ(asked(server),
+                (std::vector<std::string>{free, free, free, paid}));
     }
   }
 }
@@ -843,6 +935,68 @@ TEST(Polling, ATimedOutRequestIsRetried) {
   });
   ProviderOptions options = PollingOptions(server, 20ms);
   options.request_timeout = 100ms;
+  const auto provider = Make(options);
+  EXPECT_TRUE(provider->Init(User("ling")).ok());
+}
+
+// Conformance polling-request-never-answered, and single-context: no request
+// timeout, and FeatureHub never answers for one plan, or stops part way.
+TEST(Polling, AContextChangeWhileARequestIsNeverAnswered) {
+  for (const ConnectMode mode :
+       {ConnectMode::kActivePolling, ConnectMode::kPassivePolling}) {
+    for (const bool half : {false, true}) {
+      SCOPED_TRACE(static_cast<int>(mode));
+      SCOPED_TRACE(half);
+      std::atomic<bool> dropped{false};
+      TestServer server([&](const Request& request, int, Reply& r) {
+        const std::string body = WhoBody(request);
+        if (request.Header("x-featurehub") != SnackHeader("tofu")) {
+          return r.Send(200, body);
+        }
+        const std::string answer =
+            "HTTP/1.1 200 OK\r\nContent-Length: " + std::to_string(body.size()) +
+            "\r\n\r\n" + body;
+        if (half) r.Raw(answer.substr(0, answer.size() - body.size() / 2));
+        dropped = r.WaitForDrop();
+      });
+      ProviderOptions options = PollingOptions(server, 60s, kServerKey, mode);
+      options.request_timeout = 0ms;
+      options.wait_for_ready = 500ms;
+      const auto provider = Make(options);
+      EXPECT_FALSE(provider->Init(Eating("tofu")).ok());
+      // They share one wait, and the next plan is asked for after it.
+      const auto start = std::chrono::steady_clock::now();
+      std::vector<std::thread> reads;
+      for (int i = 0; i < 4; ++i) {
+        reads.emplace_back([&] {
+          Read(*provider, "who", Eating("tofu"));
+          EXPECT_LT(std::chrono::steady_clock::now() - start, 900ms);
+        });
+      }
+      for (std::thread& read : reads) read.join();
+      const auto changed = std::chrono::steady_clock::now();
+      EXPECT_TRUE(provider->SetContext(Eating("paid")).ok());
+      EXPECT_LT(std::chrono::steady_clock::now() - changed, 300ms);
+      EXPECT_TRUE(Eventually([&] { return dropped.load(); }));
+      EXPECT_EQ(Read(*provider, "who", Eating("paid")), SnackHeader("paid"));
+      EXPECT_EQ(server.request_count(), 2);
+    }
+  }
+}
+
+// The same conformance: a timeout is for the whole answer.
+TEST(Polling, HalfAnAnswerTimesOut) {
+  TestServer server([](const Request&, int n, Reply& r) {
+    if (n > 1) return r.Send(200, kPastry);
+    r.Raw("HTTP/1.1 200 OK\r\nContent-Length: 1000\r\n\r\n[");
+    for (int i = 0; i < 100; ++i) {
+      r.Wait(20ms);
+      r.Raw(" ");
+    }
+  });
+  ProviderOptions options = PollingOptions(server, 20ms);
+  options.request_timeout = 200ms;
+  options.wait_for_ready = 1s;
   const auto provider = Make(options);
   EXPECT_TRUE(provider->Init(User("ling")).ok());
 }

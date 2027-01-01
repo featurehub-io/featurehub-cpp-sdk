@@ -3,6 +3,7 @@
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <atomic>
 #include <thread>
 
@@ -32,6 +33,10 @@ class RepositoryTest : public ::testing::Test {
     return repository_.impl().Evaluate(key, {}, {}).feature != nullptr;
   }
   // Always the same user, whose own attribute changes.
+  bool HoldsCurrentContext() {
+    return repository_.impl().Holds(repository_.CurrentContext().generation);
+  }
+
   void ChangeContext(const std::string& snack) {
     repository_.impl().ChangeContext(
         {{"userkey", {false, {"ling"}}}, {"snack", {false, {snack}}}});
@@ -242,6 +247,156 @@ TEST_F(RepositoryTest, AStoreDoesNotUndoARename) {
       FeatureSource::kStore);
   EXPECT_EQ(Value("newer"), "uni");
   EXPECT_TRUE(Value("new").is_null());
+}
+
+// The store's copy is from before the rename though it is older too.
+TEST_F(RepositoryTest, AStoresOlderCopyDoesNotUndoARename) {
+  repository_.NotifyFeatures(
+      json::array({Feature("1", "new", 2, "STRING", "tofu")}));
+  const json old = Feature("1", "old", 1, "STRING", "uni");
+  const json other = Feature("2", "new", 5, "STRING", "juad");
+  for (const json& stored : {json::array({old, other}),
+                             json::array({other, old})}) {
+    repository_.NotifyFeatures(stored, FeatureSource::kStore);
+    EXPECT_EQ(Value("new"), "tofu") << stored;
+    EXPECT_FALSE(Has("old")) << stored;
+  }
+  EXPECT_TRUE(changes_.empty());
+}
+
+// One of them is out of date, whichever is last.
+TEST_F(RepositoryTest, AStoresKeyHeldTwice) {
+  const json newer = Feature("1", "b", 2, "STRING", "uni");
+  const json old = Feature("2", "b", 1, "STRING", "juad");
+  for (const json& stored : {json::array({newer, old}),
+                             json::array({old, newer})}) {
+    SCOPED_TRACE(stored);
+    FeatureRepository repository;
+    repository.NotifyFeatures(
+        json::array({Feature("1", "b", 1, "STRING", "tofu"),
+                     Feature("2", "c", 1, "STRING", "pastry")}));
+    repository.NotifyFeatures(stored, FeatureSource::kStore);
+    const auto value = [&](const char* key) {
+      return repository.impl().Evaluate(key, {}, {}).value;
+    };
+    EXPECT_EQ(value("b"), "uni");
+    EXPECT_EQ(value("c"), "pastry");
+    EXPECT_EQ(repository.impl().IdsAndVersions().size(), 2);
+  }
+}
+
+// Conformance renamed-feature-store: a feature whose key a kept one has is
+// ignored, but it is in the store's set, so a copy held under another key stays.
+TEST_F(RepositoryTest, AnIgnoredFeatureOfAStoresIsNotRemoved) {
+  const json old = Feature("1", "uni", 1, "STRING", "uni");
+  const json moved = Feature("2", "chago", 2, "STRING", "fiona");
+  const json third = Feature("3", "chago", 1, "STRING", "tofu");
+  for (const json& stored :
+       {json::array({old, moved}), json::array({moved, old}),
+        json::array({old, moved, third}), json::array({third, old, moved})}) {
+    SCOPED_TRACE(stored);
+    FeatureRepository repository;
+    repository.NotifyFeatures(
+        json::array({Feature("1", "chago", 2, "STRING", "ling"),
+                     Feature("2", "juad", 1, "STRING", "orm")}));
+    repository.NotifyFeatures(stored, FeatureSource::kStore);
+    const auto value = [&](const char* key) {
+      return repository.impl().Evaluate(key, {}, {}).value;
+    };
+    EXPECT_EQ(value("chago"), "ling");
+    EXPECT_EQ(value("juad"), "orm");
+    EXPECT_EQ(repository.impl().IdsAndVersions().size(), 2);
+  }
+}
+
+// Two others of the store's have the kept one's key, in every order.
+TEST_F(RepositoryTest, EveryIgnoredFeatureOfAStoresIsInItsSet) {
+  for (const int version : {1, 2}) {
+    std::vector<json> stored{Feature("1", "uni", 1, "STRING", "uni"),
+                             Feature("2", "chago", 2, "STRING", "fiona"),
+                             Feature("3", "chago", version, "STRING", "tofu")};
+    std::sort(stored.begin(), stored.end());
+    do {
+      SCOPED_TRACE(json(stored));
+      FeatureRepository repository;
+      repository.NotifyFeatures(
+          json::array({Feature("1", "chago", 2, "STRING", "ling"),
+                       Feature("2", "juad", 1, "STRING", "orm"),
+                       Feature("3", "pastry", 1, "STRING", "kwong")}));
+      repository.NotifyFeatures(json(stored), FeatureSource::kStore);
+      const auto value = [&](const char* key) {
+        return repository.impl().Evaluate(key, {}, {}).value;
+      };
+      EXPECT_EQ(value("chago"), "ling");
+      EXPECT_EQ(value("juad"), "orm");
+      EXPECT_EQ(value("pastry"), "kwong");
+      EXPECT_EQ(repository.impl().IdsAndVersions().size(), 3);
+    } while (std::next_permutation(stored.begin(), stored.end()));
+  }
+}
+
+// With nothing to show which is out of date, the last is taken.
+TEST_F(RepositoryTest, AStoresKeyHeldTwiceWithNothingElseKnown) {
+  repository_.NotifyFeatures(
+      json::array({Feature("1", "kwong", 5, "STRING", "uni"),
+                   Feature("2", "kwong", 1, "STRING", "tofu")}),
+      FeatureSource::kStore);
+  EXPECT_EQ(Value("kwong"), "tofu");
+}
+
+// Every set that a store can have from before some of the features held were
+// renamed or changed: none of them changes anything.
+TEST_F(RepositoryTest, NoOldSetOfAStoresChangesAnything) {
+  const std::vector<std::string> keys{"a", "b", "c", "d"};
+  for (const std::vector<int>& versions :
+       {std::vector<int>{1, 1, 1}, {2, 2, 2}, {1, 2, 3}, {3, 1, 2}}) {
+    json held = json::array();
+    for (int i = 0; i < 3; ++i) {
+      held.push_back(Feature(std::to_string(i), keys[i], versions[i], "STRING",
+                             "held" + std::to_string(i)));
+    }
+    FeatureRepository repository;
+    repository.NotifyFeatures(held);
+    int changes = 0;
+    repository.AddFeaturesChangedListener([&](const auto&) { ++changes; });
+    const auto now = [&] {
+      std::string all;
+      for (const std::string& key : keys) {
+        all += repository.impl().Evaluate(key, {}, {}).value.dump() + " ";
+      }
+      return all;
+    };
+    const std::string before = now();
+    int tried = 0;
+    for (int arrangement = 0; arrangement < 64; ++arrangement) {
+      const int key_of[] = {arrangement % 4, arrangement / 4 % 4,
+                            arrangement / 16};
+      for (int a = 1; a <= versions[0]; ++a) {
+        for (int b = 1; b <= versions[1]; ++b) {
+          for (int c = 1; c <= versions[2]; ++c) {
+            const int version_of[] = {a, b, c};
+            std::vector<int> order{0, 1, 2};
+            do {
+              json stored = json::array();
+              for (const int i : order) {
+                // The copy at the version and key held is the one held.
+                stored.push_back(
+                    key_of[i] == i
+                        ? held[i]
+                        : Feature(std::to_string(i), keys[key_of[i]],
+                                  version_of[i], "STRING", "old"));
+              }
+              ++tried;
+              repository.NotifyFeatures(stored, FeatureSource::kStore);
+              ASSERT_EQ(now(), before) << stored;
+              ASSERT_EQ(changes, 0) << stored;
+            } while (std::next_permutation(order.begin(), order.end()));
+          }
+        }
+      }
+    }
+    EXPECT_GE(tried, 64 * 6);
+  }
 }
 
 // The store has the feature held, and one made again with its key.
@@ -558,7 +713,7 @@ TEST_F(RepositoryTest, FailureDuringAContextChangeKeepsTheOldFeatures) {
   EXPECT_THAT(readiness_, ElementsAre(Readiness::kReady, Readiness::kStale));
   EXPECT_TRUE(repository_.connection_failed());
   EXPECT_EQ(Value("ling"), "uni");
-  EXPECT_FALSE(repository_.impl().HoldsCurrentContext());
+  EXPECT_FALSE(HoldsCurrentContext());
   // A later full set is applied, but it stays stale.
   repository_.NotifyFeatures(json::array({Feature("1", "ling", 2, "STRING", "tofu")}));
   EXPECT_EQ(repository_.readiness(), Readiness::kStale);
@@ -570,13 +725,13 @@ TEST_F(RepositoryTest, ChangingBackToTheHeldContextAsItStops) {
   repository_.NotifyFeatures(json::array({Feature("1", "f", 1, "STRING", "uni")}));
   ChangeContext("mango");
   ChangeContext("char-siu");
-  EXPECT_FALSE(repository_.impl().HoldsCurrentContext());
+  EXPECT_FALSE(HoldsCurrentContext());
   repository_.NotifyFailure("rejected");
-  EXPECT_TRUE(repository_.impl().HoldsCurrentContext());
+  EXPECT_TRUE(HoldsCurrentContext());
   ChangeContext("mango");
-  EXPECT_FALSE(repository_.impl().HoldsCurrentContext());
+  EXPECT_FALSE(HoldsCurrentContext());
   ChangeContext("char-siu");
-  EXPECT_TRUE(repository_.impl().HoldsCurrentContext());
+  EXPECT_TRUE(HoldsCurrentContext());
 }
 
 TEST_F(RepositoryTest, IgnoresFeaturesForAnEarlierContext) {

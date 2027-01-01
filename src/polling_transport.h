@@ -2,9 +2,9 @@
 #define FEATUREHUB_SRC_POLLING_TRANSPORT_H_
 
 #include <memory>
-#include <thread>
 
 #include "featurehub/transport.h"
+#include "src/thread_util.h"
 
 namespace featurehub::internal {
 
@@ -22,7 +22,7 @@ class PollingTransport : public Transport {
  private:
   class Worker;
   std::shared_ptr<Worker> worker_;
-  std::thread thread_;
+  WorkerThread thread_;
 };
 
 }  // namespace featurehub::internal

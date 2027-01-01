@@ -11,7 +11,6 @@
 #include "src/http.h"
 #include "src/js.h"
 #include "src/repository_impl.h"
-#include "src/thread_util.h"
 
 namespace featurehub::internal {
 
@@ -269,7 +268,7 @@ PollingTransport::PollingTransport(TransportTarget target)
 PollingTransport::~PollingTransport() { PollingTransport::Close(); }
 
 void PollingTransport::Start() {
-  thread_ = std::thread([worker = worker_] { worker->Run(); });
+  thread_.Start([worker = worker_] { worker->Run(); });
 }
 
 void PollingTransport::ContextChanged() { worker_->ContextChanged(); }
@@ -280,7 +279,7 @@ void PollingTransport::RefreshIfStale(milliseconds max_wait) {
 
 void PollingTransport::Close() {
   worker_->Close();
-  JoinOrDetach(thread_);
+  thread_.Stop();
 }
 
 }  // namespace featurehub::internal

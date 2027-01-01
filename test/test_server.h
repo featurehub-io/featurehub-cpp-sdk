@@ -22,6 +22,7 @@ struct Request {
   std::map<std::string, std::string> headers;  // by lowercase name
   std::string body;
   std::chrono::steady_clock::time_point at;
+  int connection = 0;  // its number, from 1
 
   bool Has(const std::string& name) const { return headers.count(name) > 0; }
   std::string Header(const std::string& name) const {
@@ -62,12 +63,13 @@ class TestServer {
   ~TestServer();
 
   std::string url() const;
+  // In the order the client connected.
   std::vector<Request> requests() const;
   int request_count() const { return static_cast<int>(requests().size()); }
 
  private:
   void Accept();
-  void Serve(int socket);
+  void Serve(int socket, int connection);
 
   Handler handler_;
   int listener_ = -1;

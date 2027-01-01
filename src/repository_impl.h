@@ -19,6 +19,7 @@
 #include "featurehub/logger.h"
 #include "featurehub/repository.h"
 #include "src/strategies.h"
+#include "src/thread_util.h"
 
 namespace featurehub {
 
@@ -38,7 +39,8 @@ struct RawUpdate {
   uint64_t number;
 };
 
-class FeatureRepository::Impl {
+class FeatureRepository::Impl
+    : public std::enable_shared_from_this<FeatureRepository::Impl> {
  public:
   using Clock = std::chrono::steady_clock;
   using RawUpdateListener = std::function<void(const RawUpdate&)>;
@@ -61,28 +63,56 @@ class FeatureRepository::Impl {
   std::vector<std::pair<std::string, int64_t>> IdsAndVersions() const;
 
   void SetLog(LogHandler log);
+
+  // The provider's own listeners, set before anything can change. An
+  // application's listener that is blocked does not hold them up. They must
+  // not call the application's: `drain` is called after them, to do that.
+  struct ProviderListeners {
+    ReadinessListener readiness;
+    ConnectionEventListener connection;
+    FeaturesChangedListener features;
+    std::function<void()> drain;
+  };
+  void SetProviderListeners(ProviderListeners listeners) {
+    provider_ = std::move(listeners);
+  }
+
   void Log(LogLevel level, std::string_view message) const;
 
   // Replaces the context features are fetched for. Ready becomes Stale until
   // they arrive. Does nothing if it is the same one. Returns true if it
-  // changed.
-  bool ChangeContext(const internal::Attributes& attributes);
+  // changed. Sets `generation` to the context's.
+  bool ChangeContext(const internal::Attributes& attributes,
+                     uint64_t* generation = nullptr);
 
-  // Whether the features held are for the current context.
-  bool HoldsCurrentContext() const;
+  // Whether the features held are for the context with a generation.
+  bool Holds(uint64_t generation) const;
   bool stopped() const;  // connection failed, or environment stale
 
   // Waits for features (for the current context), or for it to be known that
-  // they will not come. Returns true if they are held.
-  bool WaitForFeatures(Clock::time_point deadline);
+  // they will not come. Returns true if they are held. With a `generation`,
+  // only that context's count: it ends if there is a newer one.
+  bool WaitForFeatures(Clock::time_point deadline,
+                       std::optional<uint64_t> generation = std::nullopt);
   // Ends every wait for good.
   void Close();
+  // Once nothing brings features any more.
+  void WaitForListeners(Clock::time_point deadline) {
+    dispatcher_.WaitForOwnThread(deadline);
+  }
 
   // How many of the source's polls have failed, and how many had when whoever
   // is asking for the current context began to. One that failed since then is
   // the answer: callers who wait for the same request share its failure.
   std::atomic<uint64_t> failed_polls{0};
   std::atomic<uint64_t> failed_polls_when_asked{0};
+  // The newest of those who ask at once is the one that counts.
+  void AskAgainAfter(uint64_t failed) {
+    uint64_t before = failed_polls_when_asked;
+    while (before < failed && !failed_polls_when_asked.compare_exchange_weak(
+                                  before, failed)) {
+    }
+  }
 
   // How many are waiting for features now.
   std::atomic<int> waiting{0};
@@ -95,6 +125,50 @@ class FeatureRepository::Impl {
   // store, has ever given a full set.
   bool has_source_set() const;
 
+  // Whether it has for the current context.
+  bool HasSourceAnswered() const;
+
+  // While one exists, listeners are not told anything on this thread. They are
+  // told what has been put off when it is destroyed, or by Tell: no lock may be
+  // held then, so make it before taking one.
+  class Deferral {
+   public:
+    explicit Deferral(Impl& repository) : repository_(repository) {
+      Defer();
+    }
+    ~Deferral() { EndDefer(); }
+    Deferral(const Deferral&) = delete;
+    Deferral& operator=(const Deferral&) = delete;
+    bool HasWaiting() const {
+      return repository_.provider_dispatcher_.HasWaiting() ||
+             repository_.dispatcher_.HasWaiting();
+    }
+    void Tell() {
+      EndDefer();
+      Defer();
+    }
+
+   private:
+    void Defer() {
+      repository_.provider_dispatcher_.Defer();
+      repository_.dispatcher_.Defer();
+    }
+    void EndDefer() {
+      repository_.provider_dispatcher_.EndDefer();
+      repository_.dispatcher_.EndDefer();
+      repository_.Drain();
+    }
+    Impl& repository_;
+  };
+
+  // The feature with a key, null if there is none. False if the features held
+  // are not those of the context with `generation`, where one is given.
+  bool Find(std::string_view key, std::optional<uint64_t> generation,
+            std::shared_ptr<const FeatureState>* feature) const;
+  static Evaluation Evaluate(
+      std::shared_ptr<const FeatureState> feature,
+      const internal::Attributes& context,
+      const std::vector<std::shared_ptr<ValueInterceptor>>& interceptors);
   Evaluation Evaluate(
       std::string_view key, const internal::Attributes& context,
       const std::vector<std::shared_ptr<ValueInterceptor>>& interceptors) const;
@@ -126,9 +200,18 @@ class FeatureRepository::Impl {
   void KeepHeldContext() {
     if (context_.header == held_header_) held_generation_ = context_.generation;
   }
+  // Posts a call of an application's listener, unless it is removed by then.
+  template <typename Listener, typename... Args>
+  void PostTo(int id, const Listener& listener, Args... args) {
+    dispatcher_.Post([this, id, listener = Listener(listener), args...] {
+      if (IsListening(id)) listener(args...);
+    });
+  }
+  bool IsListening(int id) const;
   void PostConnectionEvent(ConnectionEvent event);
   void PostFeaturesChanged(std::vector<std::string> keys);
 
+  // Tells listeners what has been posted: the provider's own first.
   void Drain();
 
   mutable std::mutex mutex_;
@@ -157,7 +240,9 @@ class FeatureRepository::Impl {
   internal::Listeners<FeaturesChangedListener> features_listeners_;
   internal::Listeners<RawUpdateListener> raw_listeners_;
   uint64_t updates_ = 0;  // how many FeatureHub has sent
-  internal::Dispatcher dispatcher_;
+  ProviderListeners provider_;
+  internal::Dispatcher provider_dispatcher_;  // for those
+  internal::Dispatcher dispatcher_;           // for the application's
   LogHandler log_;
 };
 

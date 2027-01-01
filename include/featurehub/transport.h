@@ -57,10 +57,13 @@ struct TransportTarget {
 };
 
 // Moves features from a source into the repository. The SDK has transports for
-// FeatureHub; supply a TransportFactory to use another source.
+// FeatureHub; supply a TransportFactory to use another source. Notify the
+// repository with FeatureSource::kFeatureHub, which is the default, and not
+// kStore: a store's features are not the source's answer.
 //
 // No method may block, except RefreshIfStale for at most `max_wait`, and
-// Close.
+// Close. In particular, ContextChanged must not wait for another thread that
+// uses the provider: that one may be waiting for it.
 class Transport {
  public:
   virtual ~Transport() = default;
@@ -78,7 +81,9 @@ class Transport {
   // if they are older than the poll interval, and wait for them.
   virtual void RefreshIfStale(std::chrono::milliseconds /*max_wait*/) {}
 
-  // Stops, and releases connections.
+  // Stops, and releases connections. Listeners are called on the thread that
+  // notifies the repository, and one may be waiting for this: do not wait for
+  // such a thread without a limit. An exception is logged.
   virtual void Close() = 0;
 };
 
