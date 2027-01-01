@@ -5,6 +5,7 @@
 #include <cstdlib>
 #include <fstream>
 
+#include "src/repository_impl.h"
 #include "test/provider_util.h"
 
 namespace featurehub::testing {
@@ -68,6 +69,103 @@ TEST_F(LocalYamlTest, StoreAndInterceptorTogether) {
   EXPECT_EQ(Read(*provider, "kwong-pastry", user), "durian and more");
   EXPECT_EQ((*provider->GetIntegerEvaluation("new-key", 0, user))->GetErrorCode(),
             openfeature::ErrorCode::kFlagNotFound);
+}
+
+// feature-store.yaml after_featurehub: its set would remove the others.
+TEST_F(LocalYamlTest, IsIgnoredOnceFeatureHubHasSentItsFeatures) {
+  Write("flagValues: {kwong-pastry: mango, new-key: 1}");
+  const auto repository = std::make_shared<FeatureRepository>();
+  std::atomic<int> warnings{0};
+  LocalYamlFeatureStore store(
+      file_, [&warnings](LogLevel, std::string_view) { ++warnings; });
+  FeatureStoreTarget target;
+  target.repository = repository;
+  repository->NotifyFeatures(nlohmann::json::array(
+      {Feature("1", "kwong-pastry", 0, "STRING", "durian"),
+       Feature("2", "orm", 1, "STRING", "uni")}));
+  std::atomic<int> changes{0};
+  repository->AddFeaturesChangedListener([&](const auto&) { ++changes; });
+  ASSERT_TRUE(store.Attach(target).ok());
+  EXPECT_EQ(changes, 0);
+  EXPECT_EQ(warnings, 1);
+  EXPECT_EQ(repository->impl().Evaluate("kwong-pastry", {}, {}).value, "durian");
+  EXPECT_EQ(repository->impl().Evaluate("orm", {}, {}).value, "uni");
+  EXPECT_EQ(repository->impl().Evaluate("new-key", {}, {}).feature, nullptr);
+  // While the user's change of context is waited for, too.
+  repository->impl().ChangeContext({{"snack", {false, {"mango"}}}});
+  ASSERT_TRUE(store.Attach(target).ok());
+  EXPECT_EQ(repository->readiness(), Readiness::kStale);
+}
+
+// Conformance read-only-yaml-after-store.
+TEST_F(LocalYamlTest, IsIgnoredOnceAReadOnlyStoreHasLoaded) {
+  Write("flagValues: {kwong-pastry: mango, new-key: 1}");
+  const auto repository = std::make_shared<FeatureRepository>();
+  LocalYamlFeatureStore store(file_, quiet_);
+  FeatureStoreTarget target;
+  target.repository = repository;
+  target.read_only = true;
+  ASSERT_TRUE(store.Attach(target).ok());
+  EXPECT_EQ(repository->impl().Evaluate("kwong-pastry", {}, {}).value, "mango");
+
+  repository->impl().ReplaceWithStored(nlohmann::json::array(
+      {Feature("1", "kwong-pastry", -1, "STRING", "durian")}));
+  std::atomic<int> told{0};
+  repository->AddFeaturesChangedListener([&](const auto&) { ++told; });
+  uint64_t number = 0;
+  repository->impl().AddRawUpdateListener([&](const auto&) { ++told; }, &number);
+  ASSERT_TRUE(store.Attach(target).ok());
+  EXPECT_EQ(told, 0);
+  EXPECT_EQ(repository->impl().Evaluate("kwong-pastry", {}, {}).value, "durian");
+  EXPECT_EQ(repository->impl().Evaluate("new-key", {}, {}).feature, nullptr);
+}
+
+// A parser's message can quote the file (conformance errors-in-logs).
+TEST_F(LocalYamlTest, ErrorsDoNotQuoteTheFile) {
+  for (const char* const text :
+       {"flagValues:\n  kwong: *always-wonder\n",
+        "flagValues:\n  always-wonder: [1\n",
+        "flagValues:\n  kwong: !<always-wonder 1\n"}) {
+    Write(text);
+    std::string log;
+    LocalYamlValueInterceptor::Options options;
+    options.filename = file_;
+    options.log = [&log](LogLevel, std::string_view message) { log += message; };
+    const LocalYamlValueInterceptor interceptor(options);
+    EXPECT_NE(log.find("line "), std::string::npos) << log;
+    EXPECT_EQ(log.find("always"), std::string::npos) << log;
+  }
+}
+
+// Whether or not the parser accepts it, and with no line number if it has none.
+TEST_F(LocalYamlTest, NothingOfAFileIsLogged) {
+  for (const char* const text :
+       {"flagValues:\n  chago: *always-wonder\n",
+        "flagValues:\n  always-wonder: 1\n  always-wonder: 2\n",
+        "flagValues:\n  chago: \"always-wonder\n",
+        "flagValues:\n  chago: !always-wonder 1\n", "always-wonder\n",
+        "flagValues: always-wonder\n",
+        "%always-wonder 1\n---\nflagValues: {chago: 1}\n"}) {
+    SCOPED_TRACE(text);
+    Write(text);
+    // The parser might write to these itself.
+    ::testing::internal::CaptureStdout();
+    ::testing::internal::CaptureStderr();
+    std::string log;
+    const LogHandler handler = [&log](LogLevel, std::string_view message) {
+      log += message;
+    };
+    LocalYamlValueInterceptor::Options options;
+    options.filename = file_;
+    options.log = handler;
+    const LocalYamlValueInterceptor interceptor(options);
+    const auto status = LocalYamlFeatureStore(file_, handler)
+                            .Attach({std::make_shared<FeatureRepository>()});
+    log += status.message();
+    log += ::testing::internal::GetCapturedStdout();
+    log += ::testing::internal::GetCapturedStderr();
+    EXPECT_EQ(log.find("always"), std::string::npos) << log;
+  }
 }
 
 TEST_F(LocalYamlTest, StoreIds) {

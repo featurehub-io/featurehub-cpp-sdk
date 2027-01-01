@@ -161,6 +161,25 @@ TEST(Streaming, WhichEventsAreUnreadable) {
   }
 }
 
+// Conformance new-context-single-update: until the new context's full set, an
+// event id would tell Edge that everything up to it is held.
+TEST(Streaming, NoEventIdBeforeANewContextsFullSet) {
+  for (const char* const event : {"feature", "delete_feature", "ack"}) {
+    TestServer server([event](const Request&, int n, Reply& r) {
+      r.Stream();
+      if (n == 2) return r.Event(event, Features(2, "uni"), "7");
+      r.Event("features", Features(1, "pastry"), "1");
+      (void)r.WaitForDrop();
+    });
+    const auto provider = Make(OptionsFor(server, kServerKey));
+    ASSERT_TRUE(provider->Init(Eating("char-siu")).ok());
+    EXPECT_EQ(Read(*provider, "kwong", Eating("mango")), "pastry");
+    const auto requests = server.requests();
+    ASSERT_EQ(requests.size(), 3);
+    EXPECT_FALSE(requests[2].Has("last-event-id")) << event;
+  }
+}
+
 TEST(Streaming, ShortConnectionsBackOffAndStop) {
   std::atomic<int> warnings{0};
   TestServer server([](const Request&, int n, Reply& r) {

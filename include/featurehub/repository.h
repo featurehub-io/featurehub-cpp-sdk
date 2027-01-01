@@ -16,7 +16,7 @@ namespace featurehub {
 enum class Readiness {
   kNotReady,  // no features are held
   kReady,     // features are held and are current
-  kStale,     // features are held, but may not be current
+  kStale,     // there are features to use, but they may not be current
   kFailed,    // the connection failed before any features arrived; final
 };
 
@@ -96,8 +96,11 @@ class FeatureRepository {
   SourceContext CurrentContext() const;
 
   // Listeners are called one at a time, in the order things happened, on the
-  // thread that caused them. A connection event listener added after an event
-  // is told of it at once.
+  // thread that caused them. A readiness that has changed again before a
+  // listener's turn comes is not told to it, so one can be told kStale without
+  // ever being told kReady. kStale means there are features to use: code that
+  // waits for the first ones has to go on for it as well as for kReady. A
+  // connection event listener added after an event is told of it at once.
   int AddReadinessListener(ReadinessListener listener);
   int AddConnectionEventListener(ConnectionEventListener listener);
   int AddFeaturesChangedListener(FeaturesChangedListener listener);

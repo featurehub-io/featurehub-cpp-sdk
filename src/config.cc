@@ -208,6 +208,22 @@ absl::Status ResolveReconnectPolicy(ReconnectPolicy* policy,
   return absl::OkStatus();
 }
 
+// Whether a URL's host name or port has a % in it. It is most likely a mistyped
+// password, and libcurl would decode it and look it up. An IPv6 address in
+// brackets can have one.
+bool HasEscapedHost(std::string_view url) {
+  std::string_view host = url.substr(url.find("://") + 3);
+  host = host.substr(0, host.find_first_of("/?#"));
+  if (const size_t user = host.rfind('@'); user != std::string_view::npos) {
+    host = host.substr(user + 1);
+  }
+  if (absl::StartsWith(host, "[")) {
+    const size_t end = host.find(']');
+    host = end == std::string_view::npos ? "" : host.substr(end);
+  }
+  return absl::StrContains(host, '%');
+}
+
 }  // namespace
 
 std::string Environment(const char* name) {
@@ -288,6 +304,9 @@ absl::Status ResolveEdge(std::string* edge_url, std::string* api_key) {
     return absl::InvalidArgumentError(
         "the Edge URL must start with http:// or https://");
   }
+  if (!edge_url->empty() && HasEscapedHost(*edge_url)) {
+    return absl::InvalidArgumentError("the Edge URL is not valid");
+  }
   return absl::OkStatus();
 }
 
@@ -318,6 +337,7 @@ absl::StatusOr<Config> ResolveConfig(ProviderOptions options) {
   config.client_evaluated =
       has_key ? absl::StrContains(resolved.api_key, '*')
               : resolved.transport_factory == nullptr || !resolved.send_context;
+  config.server_evaluated_key = has_key && !config.client_evaluated;
 
   TransportTarget& target = config.target;
   target.test_polling =

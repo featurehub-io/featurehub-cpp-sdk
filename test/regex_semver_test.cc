@@ -44,6 +44,17 @@ TEST(Regex, SearchesAsJavaScriptDoes) {
            {R"((?<name>o)rm\k<name>)", "ormo", true},
            {R"(\k<name>)", "k<name>", true},
            {R"(\u0e2b)", "หลิง", true},
+           // rollout-strategies.yaml regex_vectors, 2.1.3 and 2.1.4
+           {R"(^(?<a>x)\k<a>$)", "xx", true},
+           {R"(^\x$)", "x", true},
+           {R"(^\x4$)", "x4", true},
+           {R"(^\x41$)", "A", true},
+           {R"(^\u$)", "u", true},
+           {R"(^\u12$)", "u12", true},
+           {R"(^\u{2}$)", "uu", true},
+           {R"(^[\u{2}]$)", "2", true},
+           {R"(^\\u{2}$)", "\\uu", true},
+           {R"(^\u0041$)", "A", true},
            {"หลิง", "คุณหลิงหลิง", true},
            {R"(\x6f\162m)", "orm", true},
            {R"(\101)", "A", true},
@@ -139,6 +150,12 @@ TEST(Semver, Ranges) {
            {"1.x - 1.x", "1.9.7", true},
            {"1.0.0 - x", "1.9.7", true},
            {"<0.0.0-0 || ^1.0.0", "1.1.0", true},
+           // rollout-strategies.yaml vectors, 2.1.5
+           {"^1.2+build", "1.3.0", true},
+           {"^1.2+build", "2.0.0", false},
+           {"* || >=1.2.3-beta", "1.2.3-beta", false},
+           {">=0.0.0 || >=1.2.3-beta", "1.2.3-beta", false},
+           {">=1.2.3-beta || ^3.0.0", "1.2.3-beta", true},
        }) {
     const auto range = SemverRange::Parse(c.range);
     ASSERT_NE(range, nullptr) << c.range;

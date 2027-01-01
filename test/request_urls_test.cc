@@ -119,7 +119,7 @@ TEST(RequestUrls, Fixture) {
 TEST(RequestUrls, ThePathIsSentAsItIs) {
   TestServer server(Answer);
   // Newer versions of libcurl make a path's escapes uppercase.
-  const std::string path = "/omu%7e/./isaan/../%6bwong";
+  const std::string path = "/omu%7e/./isaan/../a%7eb%7E%2d";
   const Requests sent =
       Send(server, server.url() + path, kClientKey, "..", User("orm"));
   EXPECT_EQ(sent.poll.target,

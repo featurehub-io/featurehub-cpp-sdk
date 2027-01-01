@@ -9,6 +9,7 @@
 #include "absl/strings/match.h"
 #include "absl/strings/numbers.h"
 #include "absl/strings/str_cat.h"
+#include "absl/strings/str_join.h"
 #include "src/config.h"
 #include "src/context.h"
 #include "src/dispatcher.h"
@@ -28,6 +29,11 @@ using openfeature::FlagMetadata;
 using openfeature::Reason;
 using openfeature::ResolutionDetails;
 using openfeature::Value;
+
+constexpr char kAnotherUser[] =
+    "a server-evaluated API key is for one user, and this context is another's "
+    "(having no targeting key counts as another): shut this provider down and "
+    "create a new one";
 
 // The value converted to the kind asked for, or why it cannot be.
 template <typename T>
@@ -233,6 +239,7 @@ class FeatureHubProvider::Core : public std::enable_shared_from_this<Core> {
  private:
   // From one Init to its Shutdown. A provider can be registered again.
   struct Session {
+    uint64_t number = 0;  // 1 for a provider's first
     std::shared_ptr<FeatureRepository> repository;
     std::unique_ptr<Transport> transport;
     // Those attached, or being attached: one that refused may be another
@@ -247,6 +254,8 @@ class FeatureHubProvider::Core : public std::enable_shared_from_this<Core> {
     // Guarded by the Core's mutex.
     Phase phase = Phase::kInitialising;
     bool reported_stale = false;
+    // See UserIn.
+    std::optional<std::string> user;
   };
 
   std::shared_ptr<Session> session() const {
@@ -254,9 +263,10 @@ class FeatureHubProvider::Core : public std::enable_shared_from_this<Core> {
     return session_;
   }
 
-  // Makes the session, and starts it. Null if there already is one.
-  std::shared_ptr<Session> StartSession(const Attributes& context,
-                                        Clock::time_point deadline);
+  // Makes the session, and starts it. Null if there already is one, and an
+  // error if the provider is another user's.
+  absl::StatusOr<std::shared_ptr<Session>> StartSession(
+      const Attributes& context, Clock::time_point deadline);
   void Listen(const std::shared_ptr<Session>& session);
   // `arrived` is whether Init's wait ended with features.
   absl::Status FinishInit(const std::shared_ptr<Session>& session,
@@ -264,6 +274,20 @@ class FeatureHubProvider::Core : public std::enable_shared_from_this<Core> {
   void OnReadiness(const std::shared_ptr<Session>& session, Readiness readiness);
   void OnConnectionEvent(const std::shared_ptr<Session>& session,
                          ConnectionEvent event);
+  // Counts whoever waits for a session's features. When polling passively only
+  // they ask for them again, at most once an interval.
+  class Waiting {
+   public:
+    explicit Waiting(const Session& session) : repository_(session.repository) {
+      ++repository_->impl().waiting;
+    }
+    ~Waiting() { --repository_->impl().waiting; }
+    Waiting(const Waiting&) = delete;
+    Waiting& operator=(const Waiting&) = delete;
+
+   private:
+    const std::shared_ptr<FeatureRepository> repository_;
+  };
   static void CloseSession(Session& session);
   static void CloseStores(Session& session) {
     std::vector<std::shared_ptr<FeatureStore>> stores;
@@ -273,34 +297,88 @@ class FeatureHubProvider::Core : public std::enable_shared_from_this<Core> {
     }
     for (const auto& store : stores) store->Close();
   }
+  // The user key of a context, "" if it has none.
+  static std::string UserOf(const Attributes& context) {
+    const auto wire = internal::WireAttributes(context);
+    const auto it = wire.find("userkey");
+    return it == wire.end() ? "" : absl::StrJoin(it->second, ",");
+  }
+  // The one user of a source that is sent the context: the user key, empty for
+  // an anonymous one. Not known until a context says. A server-evaluated key's
+  // is the provider's for good: closing it does not change whose it is. Called
+  // with the lock held.
+  std::optional<std::string>& UserIn(Session& session) {
+    return config_.server_evaluated_key ? user_ : session.user;
+  }
+  // Whether a context is the session's user's. The first one says who that is.
+  bool IsTheUser(Session& session, const Attributes& context) {
+    std::string user = UserOf(context);
+    const std::lock_guard<std::mutex> lock(mutex_);
+    std::optional<std::string>& known = UserIn(session);
+    if (known) return *known == user;
+    known = std::move(user);
+    return true;
+  }
+  // Whether a running session can be initialised with a context. One with no
+  // user key says nothing about who the user is, and is accepted for another
+  // domain, but not after an Init that failed, if the user is known by now.
+  bool IsForInit(Session& session, const Attributes& context, bool failed) {
+    const std::string user = UserOf(context);
+    if (!user.empty()) return IsTheUser(session, context);
+    const std::lock_guard<std::mutex> lock(mutex_);
+    const std::optional<std::string>& known = UserIn(session);
+    return !failed || !known || known->empty();
+  }
+  // Whether a context is refused though the provider is not running.
+  bool IsAnothersWhileClosed(const Attributes& context) const {
+    const std::string user = UserOf(context);
+    const std::lock_guard<std::mutex> lock(mutex_);
+    return user_ && *user_ != user;
+  }
   bool IsClosed(const Session& session) const {
     const std::lock_guard<std::mutex> lock(mutex_);
     return session.phase == Session::Phase::kClosed;
   }
 
-  // Called with the lock held; Drain is called once it is released.
-  void PostEvent(ProviderEvent event) {
+  // Called with the lock held; Drain is called once it is released. What still
+  // waits when the session has been replaced is dropped: it would be taken for
+  // the new one's.
+  template <typename Listener, typename Event>
+  void Post(const Session& session, Listener listener, Event event) {
+    dispatcher_.Post([this, number = session.number,
+                      listener = std::move(listener),
+                      event = std::move(event)] {
+      {
+        const std::lock_guard<std::mutex> lock(mutex_);
+        if (number != sessions_) return;
+      }
+      listener(event);
+    });
+  }
+  void PostEvent(const Session& session, const ProviderEvent& event) {
     for (const auto& [id, listener] : event_listeners_) {
-      dispatcher_.Post([listener = listener, event] { listener(event); });
+      Post(session, listener, event);
     }
   }
   void PostReady(Session& session) {
     session.phase = Session::Phase::kReady;
-    PostEvent({ProviderEventType::kReady, {}, std::nullopt, ""});
+    PostEvent(session, {ProviderEventType::kReady, {}, std::nullopt, ""});
     if (session.repository->impl().stopped()) PostStale(session);
   }
   void PostStale(Session& session) {
     if (session.reported_stale) return;
     session.reported_stale = true;
     const std::string failure = session.repository->failure_message();
-    PostEvent({ProviderEventType::kStale,
+    PostEvent(session,
+              {ProviderEventType::kStale,
                {},
                std::nullopt,
                failure.empty() ? "the environment is stale" : failure});
   }
   void PostFatal(Session& session) {
     session.phase = Session::Phase::kFatal;
-    PostEvent({ProviderEventType::kError,
+    PostEvent(session,
+              {ProviderEventType::kError,
                {},
                ErrorCode::kProviderFatal,
                session.repository->failure_message()});
@@ -316,6 +394,11 @@ class FeatureHubProvider::Core : public std::enable_shared_from_this<Core> {
   // are not held by the deadline, or cannot be.
   bool HoldContext(Session& session, const Attributes& context,
                    Clock::time_point deadline, bool ask_again) const;
+
+  // The same for a context the application asks for: a request for it that
+  // failed is made again.
+  bool AskForContext(Session& session, const Attributes& context,
+                     Clock::time_point deadline) const;
 
   // Calls the session's transport, if it has one yet. A custom one can throw:
   // that is logged, and the features held are used.
@@ -349,6 +432,8 @@ class FeatureHubProvider::Core : public std::enable_shared_from_this<Core> {
 
   mutable std::mutex mutex_;
   std::shared_ptr<Session> session_;
+  uint64_t sessions_ = 0;  // how many there have been
+  std::optional<std::string> user_;  // see UserIn
   int next_listener_ = 1;
   internal::Listeners<EventListener> event_listeners_;
   internal::Listeners<FeatureRepository::ConnectionEventListener>
@@ -356,7 +441,7 @@ class FeatureHubProvider::Core : public std::enable_shared_from_this<Core> {
   internal::Dispatcher dispatcher_;
 };
 
-std::shared_ptr<FeatureHubProvider::Core::Session>
+absl::StatusOr<std::shared_ptr<FeatureHubProvider::Core::Session>>
 FeatureHubProvider::Core::StartSession(const Attributes& context,
                                        Clock::time_point deadline) {
   auto session = std::make_shared<Session>();
@@ -365,8 +450,19 @@ FeatureHubProvider::Core::StartSession(const Attributes& context,
   repository.impl().SetLog(config_.options.log);
   if (!config_.client_evaluated) repository.impl().ChangeContext(context);
   {
+    std::string user = UserOf(context);
     const std::lock_guard<std::mutex> lock(mutex_);
     if (session_ != nullptr) return nullptr;
+    if (!config_.client_evaluated) {
+      std::optional<std::string>& known = UserIn(*session);
+      if (known && *known != user) {
+        return absl::InvalidArgumentError(kAnotherUser);
+      }
+      // With no user key it is nobody's yet: often only a global context is
+      // known now, and the first resolution says who the user is.
+      if (!user.empty()) known = std::move(user);
+    }
+    session->number = ++sessions_;
     session_ = session;
   }
   Listen(session);
@@ -473,7 +569,8 @@ void FeatureHubProvider::Core::Listen(const std::shared_ptr<Session>& session) {
           {
             const std::lock_guard<std::mutex> lock(core.mutex_);
             if (session->phase != Session::Phase::kReady) return;
-            core.PostEvent({ProviderEventType::kConfigurationChanged, keys,
+            core.PostEvent(*session,
+                           {ProviderEventType::kConfigurationChanged, keys,
                             std::nullopt, ""});
           }
           core.Drain();
@@ -492,11 +589,48 @@ absl::Status FeatureHubProvider::Core::Init(
     if (!mapped.ok()) return mapped.status();
     context = *std::move(mapped);
   }
-  // A provider registered for a second domain is already running.
-  std::shared_ptr<Session> current = session();
-  if (current == nullptr) current = StartSession(context, deadline);
+  // A provider registered for a second domain is already running. Whether an
+  // earlier Init has failed is asked first: one that fails during this one is
+  // not asked for again.
+  std::shared_ptr<Session> current;
+  bool ready = false;
+  bool timed_out = false;
+  bool failed = false;
+  {
+    const std::lock_guard<std::mutex> lock(mutex_);
+    current = session_;
+    if (current != nullptr) {
+      ready = current->phase == Session::Phase::kReady;
+      timed_out = current->phase == Session::Phase::kTimedOut;
+      failed = timed_out || current->phase == Session::Phase::kFatal;
+    }
+  }
+  if (current == nullptr) {
+    absl::StatusOr<std::shared_ptr<Session>> started =
+        StartSession(context, deadline);
+    if (!started.ok()) return started.status();
+    current = *std::move(started);
+  }
   if (current == nullptr) current = session();
   if (current == nullptr) return absl::CancelledError("shut down");
+  if (!config_.client_evaluated) {
+    if (!IsForInit(*current, context, failed)) {
+      return absl::InvalidArgumentError(kAnotherUser);
+    }
+  }
+  // The connection is still the last Init's, with the context of that time. A
+  // transport_factory's is only told of a context if it is sent one.
+  if (timed_out &&
+      !(config_.client_evaluated && config_.options.transport_factory)) {
+    return FinishInit(current, AskForContext(*current, context, deadline));
+  }
+  // It goes on as it was, and asks for nothing.
+  if (ready) return absl::OkStatus();
+  const Waiting waiting(*current);
+  // One that failed before this began to wait is asked for again.
+  if (config_.target.mode == ConnectMode::kPassivePolling) {
+    RefreshIfStale(*current, std::chrono::milliseconds(0));
+  }
   const bool arrived = current->repository->impl().WaitForFeatures(deadline);
   return FinishInit(current, arrived);
 }
@@ -526,14 +660,20 @@ absl::Status FeatureHubProvider::Core::FinishInit(
       fatal = session->phase != Phase::kFatal;
       if (fatal) PostFatal(*session);
     } else {
+      const bool gave_up = session->repository->impl().gave_up();
       const std::string message =
-          absl::StrCat("FeatureHub did not become ready within ",
-                       config_.options.wait_for_ready.count(), "ms");
-      status = absl::DeadlineExceededError(message);
+          gave_up ? "the request for features failed, and a poll interval of 0 "
+                    "makes no other"
+                  : absl::StrCat("FeatureHub did not become ready within ",
+                                 config_.options.wait_for_ready.count(), "ms");
+      status = gave_up ? absl::UnavailableError(message)
+                       : absl::DeadlineExceededError(message);
       if (session->phase == Phase::kInitialising) {
         session->phase = Phase::kTimedOut;
-        PostEvent(
-            {ProviderEventType::kError, {}, ErrorCode::kGeneral, message});
+        PostEvent(*session, {ProviderEventType::kError,
+                             {},
+                             ErrorCode::kGeneral,
+                             message});
       }
     }
   }
@@ -549,8 +689,12 @@ void FeatureHubProvider::Core::OnReadiness(
     const std::lock_guard<std::mutex> lock(mutex_);
     // Init reports how it went itself; this is for what comes after it gave up.
     if (session->phase != Session::Phase::kTimedOut) return;
-    if (readiness == Readiness::kReady) PostReady(*session);
-    if (readiness == Readiness::kFailed) PostFatal(*session);
+    if (readiness == Readiness::kFailed) {
+      PostFatal(*session);
+    } else if (readiness != Readiness::kNotReady) {
+      // Stale if it changed again at once: it holds features all the same.
+      PostReady(*session);
+    }
   }
   if (readiness == Readiness::kFailed) CloseStores(*session);
   Drain();
@@ -562,7 +706,7 @@ void FeatureHubProvider::Core::OnConnectionEvent(
     const std::lock_guard<std::mutex> lock(mutex_);
     if (session->phase == Session::Phase::kClosed) return;
     for (const auto& [id, listener] : connection_listeners_) {
-      dispatcher_.Post([listener = listener, event] { listener(event); });
+      Post(*session, listener, event);
     }
     // Before the provider is ready, PostReady does this.
     if (session->phase == Session::Phase::kReady) PostStale(*session);
@@ -579,12 +723,10 @@ int FeatureHubProvider::Core::AddConnectionEventListener(
     if (session_ != nullptr) {
       const FeatureRepository& repository = *session_->repository;
       if (repository.connection_failed()) {
-        dispatcher_.Post(
-            [listener] { listener(ConnectionEvent::kConnectionFailed); });
+        Post(*session_, listener, ConnectionEvent::kConnectionFailed);
       }
       if (repository.environment_stale()) {
-        dispatcher_.Post(
-            [listener] { listener(ConnectionEvent::kEnvironmentStale); });
+        Post(*session_, listener, ConnectionEvent::kEnvironmentStale);
       }
     }
     connection_listeners_[id] = std::move(listener);
@@ -619,6 +761,7 @@ bool FeatureHubProvider::Core::HoldContext(Session& session,
   const auto context_changed = [](Transport& transport) {
     transport.ContextChanged();
   };
+  const Waiting waiting(session);
   const bool changed = repository.ChangeContext(context);
   if (repository.HoldsCurrentContext()) {
     // They may be a store's, and the source's request have failed.
@@ -637,28 +780,37 @@ bool FeatureHubProvider::Core::HoldContext(Session& session,
   return repository.WaitForFeatures(deadline);
 }
 
+bool FeatureHubProvider::Core::AskForContext(Session& session,
+                                             const Attributes& context,
+                                             Clock::time_point deadline) const {
+  FeatureRepository::Impl& repository = session.repository->impl();
+  const uint64_t failed_polls = repository.failed_polls;
+  const std::unique_lock<std::timed_mutex> lock(session.context_mutex,
+                                                deadline);
+  if (!lock.owns_lock()) return false;
+  repository.failed_polls_when_asked = failed_polls;
+  return HoldContext(session, context, deadline, true);
+}
+
 absl::Status FeatureHubProvider::Core::SetContext(
     const openfeature::EvaluationContext& ctx) {
   if (config_.client_evaluated) return absl::OkStatus();
   const std::shared_ptr<Session> session = this->session();
-  if (session == nullptr) {
-    return absl::FailedPreconditionError("the provider is not registered");
-  }
   const absl::StatusOr<Attributes> context =
       internal::MapEvaluationContext(ctx);
+  if (session == nullptr) {
+    if (context.ok() && IsAnothersWhileClosed(*context)) {
+      return absl::InvalidArgumentError(kAnotherUser);
+    }
+    return absl::FailedPreconditionError("the provider is not registered");
+  }
   if (!context.ok()) return context.status();
+  if (!IsTheUser(*session, *context)) {
+    return absl::InvalidArgumentError(kAnotherUser);
+  }
   const Clock::time_point deadline =
       Clock::now() + config_.options.wait_for_ready;
-  FeatureRepository::Impl& repository = session->repository->impl();
-  const uint64_t failed_polls = repository.failed_polls;
-  const std::unique_lock<std::timed_mutex> lock(session->context_mutex,
-                                                deadline);
-  if (lock.owns_lock()) {
-    repository.failed_polls_when_asked = failed_polls;
-    if (HoldContext(*session, *context, deadline, true)) {
-      return absl::OkStatus();
-    }
-  }
+  if (AskForContext(*session, *context, deadline)) return absl::OkStatus();
   return absl::DeadlineExceededError(
       "the context's features have not arrived");
 }
@@ -673,20 +825,33 @@ std::unique_ptr<ResolutionDetails<T>> FeatureHubProvider::Core::Resolve(
   };
   try {
     const std::shared_ptr<Session> session = this->session();
-    if (session == nullptr) return not_ready("the provider is not registered");
+    if (session == nullptr) {
+      const absl::StatusOr<Attributes> context =
+          internal::MapEvaluationContext(ctx);
+      if (context.ok() && IsAnothersWhileClosed(*context)) {
+        return ErrorDetails(std::move(default_value),
+                            ErrorCode::kInvalidContext, kAnotherUser);
+      }
+      return not_ready("the provider is not registered");
+    }
     FeatureRepository& repository = *session->repository;
     const Readiness readiness = repository.readiness();
     if (readiness == Readiness::kFailed) {
       return ErrorDetails(std::move(default_value), ErrorCode::kProviderFatal,
                           repository.failure_message());
     }
+    const absl::StatusOr<Attributes> context =
+        internal::MapEvaluationContext(ctx);
+    if (!config_.client_evaluated && context.ok() &&
+        !IsTheUser(*session, *context)) {
+      return ErrorDetails(std::move(default_value), ErrorCode::kInvalidContext,
+                          kAnotherUser);
+    }
     if (readiness == Readiness::kNotReady) {
       // When polling passively, only a resolution retries a failed request.
       RefreshIfStale(*session, std::chrono::milliseconds(0));
       return not_ready("no features have arrived yet");
     }
-    const absl::StatusOr<Attributes> context =
-        internal::MapEvaluationContext(ctx);
     if (!context.ok()) {
       return ErrorDetails(std::move(default_value), ErrorCode::kInvalidContext,
                           std::string(context.status().message()));

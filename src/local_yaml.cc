@@ -13,6 +13,7 @@
 #include "src/config.h"
 #include "src/hash.h"
 #include "src/js.h"
+#include "src/repository_impl.h"
 
 namespace featurehub {
 namespace {
@@ -70,6 +71,16 @@ json ToJson(const YAML::Node& node) {
   return text;
 }
 
+// What is wrong, and where. Not the parser's message, which can quote the file.
+std::string KindOf(const YAML::Exception& e) {
+  if (dynamic_cast<const YAML::BadFile*>(&e) != nullptr) {
+    return "it is missing or cannot be opened";
+  }
+  return e.mark.is_null()
+             ? "it is not valid YAML"
+             : absl::StrCat("it is not valid YAML at line ", e.mark.line + 1);
+}
+
 std::map<std::string, json> ReadValues(const std::string& filename,
                                        const LogHandler& log) {
   std::map<std::string, json> values;
@@ -86,7 +97,7 @@ std::map<std::string, json> ReadValues(const std::string& filename,
     }
   } catch (const YAML::Exception& e) {
     log(LogLevel::kWarning,
-        absl::StrCat("could not read ", filename, ": ", e.what()));
+        absl::StrCat("could not read ", filename, ": ", KindOf(e)));
     values.clear();
   }
   return values;
@@ -139,6 +150,12 @@ LocalYamlFeatureStore::LocalYamlFeatureStore(std::string filename,
 
 absl::Status LocalYamlFeatureStore::Attach(
     const FeatureStoreTarget& target) {
+  if (target.repository->impl().has_source_set()) {
+    log_(LogLevel::kWarning,
+         absl::StrCat("ignored the features in ", filename_,
+                      ", as the environment's have already arrived"));
+    return absl::OkStatus();
+  }
   json features = json::array();
   for (const auto& [key, value] : ReadValues(filename_, log_)) {
     const FeatureType type = DetectType(value);

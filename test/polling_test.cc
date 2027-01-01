@@ -159,7 +159,7 @@ TEST(Polling, PassiveRecoversFromAFailedContextChange) {
   });
   ProviderOptions options =
       PollingOptions(server, 1s, kServerKey, ConnectMode::kPassivePolling);
-  options.wait_for_ready = 500ms;
+  options.wait_for_ready = 200ms;
   const auto provider = Make(options);
   ASSERT_TRUE(provider->Init(Eating("char-siu")).ok());
   EXPECT_FALSE(provider->SetContext(Eating("mango")).ok());
@@ -444,7 +444,8 @@ TEST(Polling, OneContextAskedForByManyThreadsIsOneRequest) {
       std::atomic<int> asking{0};
       TestServer server([&](const Request& request, int n, Reply& r) {
         if (!starting && n == 1) return r.Send(200, WhoBody(request));
-        if (!starting) {  // answers once every thread has asked
+        // Answers once every thread has asked: asking after a failure is new.
+        if (!starting || (failing && n == 1)) {
           Eventually([&asking] { return asking == 20; });
           r.Wait(100ms);
         }
@@ -601,6 +602,212 @@ TEST(Polling, ContextsReplacedBeforeTheyAreAnswered) {
   EXPECT_EQ(MostForOneContext(server), 1);
 }
 
+// Conformance stale-unreadable-body.
+TEST(Polling, AnUnreadableStaleAnswerIsAnErrorLikeAnyOther) {
+  TestServer server([](const Request&, int n, Reply& r) {
+    n == 1 ? r.Send(236, "{cut") : r.Send(236, kPastry);
+  });
+  const auto provider = Make(PollingOptions(server, 100ms));
+  ASSERT_TRUE(provider->Init(User("ling")).ok());
+  EXPECT_EQ(Read(*provider, "kwong", User("ling")), "pastry");
+  EXPECT_TRUE(Eventually([&] { return provider->environment_stale(); }));
+  std::this_thread::sleep_for(250ms);
+  EXPECT_EQ(server.request_count(), 2);
+}
+
+// Conformance initialisation-zero-interval.
+TEST(Polling, InitialisingEndsWhenTheOnlyRequestFails) {
+  for (const ConnectMode mode :
+       {ConnectMode::kActivePolling, ConnectMode::kPassivePolling}) {
+    for (const char* const key : {kClientKey, kServerKey}) {
+      TestServer server([](const Request&, int, Reply& r) { r.Send(503); });
+      ProviderOptions options = PollingOptions(server, 0ms, key, mode);
+      options.wait_for_ready = 20s;
+      const auto provider = Make(options);
+      EventLog log(*provider);
+      const auto start = std::chrono::steady_clock::now();
+      EXPECT_FALSE(provider->Init(User("ling")).ok());
+      EXPECT_LT(std::chrono::steady_clock::now() - start, 5s);
+      EXPECT_EQ(log.events(), std::vector<std::string>{"ERROR GENERAL"});
+      // A store can still bring features.
+      EXPECT_FALSE(provider->connection_failed());
+      EXPECT_EQ(server.request_count(), 1);
+    }
+  }
+}
+
+// The only request failed: initialising again makes another, with either key.
+TEST(Polling, InitialisingAgainAfterAFailureAsksAgain) {
+  for (const char* const key : {kClientKey, kServerKey}) {
+    for (const ConnectMode mode :
+         {ConnectMode::kActivePolling, ConnectMode::kPassivePolling}) {
+      SCOPED_TRACE(key);
+      SCOPED_TRACE(static_cast<int>(mode));
+      std::atomic<int> failures{2};
+      TestServer server([&](const Request&, int, TestServer::Reply& r) {
+        if (failures-- > 0) return r.Send(500);
+        r.Send(200, Body(nlohmann::json::array(
+                        {Feature("1", "kwong", 1, "STRING", "pastry")})));
+      });
+      const auto provider = Make(PollingOptions(server, 0ms, key, mode));
+      EXPECT_FALSE(provider->Init(User("ling")).ok());
+      EXPECT_FALSE(provider->Init(User("ling")).ok());
+      EXPECT_EQ(server.request_count(), 2);
+      EXPECT_TRUE(provider->Init(User("ling")).ok());
+      EXPECT_EQ(Read(*provider, "kwong", User("ling")), "pastry");
+      // It is running now, and asks for nothing.
+      EXPECT_TRUE(provider->Init(User("ling")).ok());
+      EXPECT_EQ(server.request_count(), 3);
+    }
+  }
+}
+
+// Conformance waiting-zero-interval.
+TEST(Polling, WaitingEndsWhenTheOnlyRequestFails) {
+  for (const ConnectMode mode :
+       {ConnectMode::kActivePolling, ConnectMode::kPassivePolling}) {
+    std::atomic<bool> failing{true};
+    TestServer server([&failing](const Request& request, int n, Reply& r) {
+      n > 1 && failing ? r.Send(503) : r.Send(200, WhoBody(request));
+    });
+    ProviderOptions options = PollingOptions(server, 0ms, kServerKey, mode);
+    options.wait_for_ready = 20s;
+    const auto provider = Make(options);
+    ASSERT_TRUE(provider->Init(Eating("char-siu")).ok());
+    const auto start = std::chrono::steady_clock::now();
+    for (int i = 0; i < 2; ++i) {
+      const auto details =
+          *provider->GetStringEvaluation("who", "d", Eating("mango"));
+      EXPECT_EQ(details->GetErrorCode(),
+                openfeature::ErrorCode::kProviderNotReady);
+      EXPECT_EQ(server.request_count(), 2);
+    }
+    EXPECT_FALSE(provider->SetContext(Eating("mango")).ok());
+    EXPECT_EQ(server.request_count(), 3);
+    EXPECT_LT(std::chrono::steady_clock::now() - start, 5s);
+    failing = false;
+    EXPECT_TRUE(provider->SetContext(Eating("mango")).ok());
+    EXPECT_EQ(server.request_count(), 4);
+    EXPECT_EQ(Read(*provider, "who", Eating("mango")), SnackHeader("mango"));
+  }
+}
+
+// Conformance waiting-asks-again: nothing but the one that waits can ask.
+TEST(Polling, WhateverWaitsAsksAgain) {
+  TestServer server([](const Request& request, int n, Reply& r) {
+    n == 1 || n == 3 || n == 4 ? r.Send(503) : r.Send(200, WhoBody(request));
+  });
+  ProviderOptions options =
+      PollingOptions(server, 200ms, kServerKey, ConnectMode::kPassivePolling);
+  options.wait_for_ready = 10s;
+  const auto provider = Make(options);
+  ASSERT_TRUE(provider->Init(Eating("char-siu")).ok());
+  EXPECT_EQ(server.request_count(), 2);
+  EXPECT_EQ(Read(*provider, "who", Eating("mango")), SnackHeader("mango"));
+  const auto r = server.requests();
+  ASSERT_EQ(r.size(), 5);
+  for (const int i : {1, 3, 4}) {
+    EXPECT_GE(r[i].at - r[i - 1].at, 195ms) << i;
+    EXPECT_LT(r[i].at - r[i - 1].at, 3s) << i;
+  }
+  // With nobody waiting, only reads ask.
+  std::this_thread::sleep_for(500ms);
+  EXPECT_EQ(server.request_count(), 5);
+}
+
+TEST(Polling, ClosingEndsAWaitThatAsksAgain) {
+  TestServer server([](const Request& request, int n, Reply& r) {
+    n > 1 ? r.Send(503) : r.Send(200, WhoBody(request));
+  });
+  ProviderOptions options =
+      PollingOptions(server, 50ms, kServerKey, ConnectMode::kPassivePolling);
+  options.wait_for_ready = 30s;
+  const auto provider = Make(options);
+  ASSERT_TRUE(provider->Init(Eating("char-siu")).ok());
+  const auto start = std::chrono::steady_clock::now();
+  std::thread closer([&] {
+    Eventually([&] { return server.request_count() >= 4; });
+    EXPECT_TRUE(provider->Shutdown().ok());
+  });
+  const auto details =
+      *provider->GetStringEvaluation("who", "d", Eating("mango"));
+  EXPECT_EQ(details->GetErrorCode(), openfeature::ErrorCode::kProviderNotReady);
+  closer.join();
+  EXPECT_LT(std::chrono::steady_clock::now() - start, 10s);
+}
+
+// The interval in force after a failure is FeatureHub's, here a longer one.
+TEST(Polling, AFailureWaitsForFeatureHubsInterval) {
+  ::setenv("FEATUREHUB_TEST_POLLING", "true", 1);  // allows 1 second
+  TestServer server([](const Request&, int n, Reply& r) {
+    json environment = json::parse(kPastry);
+    environment[0]["pollInterval"] = 1;
+    n == 2 ? r.Send(503) : r.Send(200, environment.dump());
+  });
+  const auto provider = Make(PollingOptions(server, 50ms, kClientKey,
+                                            ConnectMode::kPassivePolling));
+  ::unsetenv("FEATUREHUB_TEST_POLLING");
+  ASSERT_TRUE(provider->Init(User("ling")).ok());
+  EXPECT_TRUE(Eventually([&] {
+    Read(*provider, "kwong", User("ling"));
+    return server.request_count() == 3;
+  }));
+  const auto r = server.requests();
+  EXPECT_GE(r[1].at - r[0].at, 995ms);
+  EXPECT_GE(r[2].at - r[1].at, 995ms);
+}
+
+// Conformance first-request-has-context and read-before-initialisation.
+TEST(Polling, TheFirstRequestHasTheContext) {
+  for (const ConnectMode mode :
+       {ConnectMode::kActivePolling, ConnectMode::kPassivePolling,
+        ConnectMode::kStreaming}) {
+    for (const auto interval : {0ms, 60000ms}) {
+      TestServer server([mode](const Request& request, int, Reply& r) {
+        r.Wait(50ms);
+        if (mode != ConnectMode::kStreaming) return r.Send(200, WhoBody(request));
+        r.Stream();
+        r.Event("features", json::parse(WhoBody(request))[0]["features"].dump());
+        (void)r.WaitForDrop();
+      });
+      const auto provider =
+          Make(PollingOptions(server, interval, kServerKey, mode));
+      const auto details =
+          *provider->GetStringEvaluation("who", "d", Eating("mango"));
+      EXPECT_EQ(details->GetErrorCode(),
+                openfeature::ErrorCode::kProviderNotReady);
+      std::this_thread::sleep_for(20ms);
+      EXPECT_EQ(server.request_count(), 0);
+      // Flags, held and not, are read all the while a context is on its way.
+      const auto while_reading = [&](const char* snack, const auto& change) {
+        std::atomic<bool> done{false};
+        std::vector<std::thread> readers;
+        for (const char* const flag : {"who", "always-wonder"}) {
+          readers.emplace_back([&, flag] {
+            while (!done) {
+              (void)provider->GetStringEvaluation(flag, "d", Eating(snack));
+              std::this_thread::sleep_for(1ms);
+            }
+          });
+        }
+        std::this_thread::sleep_for(5ms);
+        EXPECT_TRUE(change().ok());
+        done = true;
+        for (std::thread& reader : readers) reader.join();
+      };
+      while_reading("mango", [&] { return provider->Init(Eating("mango")); });
+      while_reading("tofu", [&] { return provider->SetContext(Eating("tofu")); });
+      const auto requests = server.requests();
+      ASSERT_EQ(requests.size(), 2);
+      EXPECT_EQ(requests[0].Header("x-featurehub"), SnackHeader("mango"));
+      EXPECT_EQ(requests[1].Header("x-featurehub"), SnackHeader("tofu"));
+      for (const auto& request : requests) {
+        EXPECT_THAT(request.target, Not(HasSubstr("contextSha=0&")));
+      }
+    }
+  }
+}
+
 TEST(Polling, WaitsAreBounded) {
   TestServer hanging([](const Request&, int, Reply& r) { r.Hang(); });
   ProviderOptions options = PollingOptions(hanging, 60s);
@@ -638,6 +845,29 @@ TEST(Polling, ATimedOutRequestIsRetried) {
   options.request_timeout = 100ms;
   const auto provider = Make(options);
   EXPECT_TRUE(provider->Init(User("ling")).ok());
+}
+
+// Conformance early-context-features: a flag read and a change of the context
+// at the same time make one request between them.
+TEST(Polling, AFlagReadDuringAContextChangeDoesNotAskTwice) {
+  TestServer server([](const Request& request, int, Reply& r) {
+    std::this_thread::sleep_for(5ms);
+    r.Send(200, Body(json::array({Feature("1", "who", 1, "STRING",
+                                          request.Header("x-featurehub"))})));
+  });
+  const auto provider = Make(
+      PollingOptions(server, 60s, kServerKey, ConnectMode::kPassivePolling));
+  ASSERT_TRUE(provider->Init(Eating("mango")).ok());
+  for (int i = 0; i < 20; ++i) {
+    const std::string snack = "tofu" + std::to_string(i);
+    std::thread reader([&] {
+      EXPECT_EQ(Read(*provider, "who", Eating(snack)), SnackHeader(snack));
+    });
+    EXPECT_TRUE(provider->SetContext(Eating(snack)).ok());
+    reader.join();
+    EXPECT_EQ(Read(*provider, "who", Eating(snack)), SnackHeader(snack));
+    EXPECT_EQ(server.request_count(), i + 2);
+  }
 }
 
 }  // namespace

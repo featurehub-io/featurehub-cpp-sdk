@@ -32,7 +32,9 @@ struct ProviderOptions {
   // With a client-evaluated key, one containing a '*', every flag is evaluated
   // here for its own context: a server that handles many users needs one. A
   // server-evaluated key is for one user, one provider and one context, never
-  // more.
+  // more: another user's context, going by the targeting key, is refused with
+  // INVALID_CONTEXT, even once the provider has been shut down and registered
+  // again. One without a targeting key is an anonymous user's.
   std::string api_key;
 
   // Streaming, unless there is a poll interval (FEATUREHUB_CONNECT_TYPE).
@@ -65,6 +67,8 @@ struct ProviderOptions {
   std::string proxy;
   // Called with the CURL* easy handle of each request before it is made, to
   // set options the SDK does not have (a client certificate, say).
+  // With CURLOPT_VERBOSE or CURLOPT_DEBUGFUNCTION, libcurl writes out the whole
+  // request, with the API key.
   std::function<void(void* curl_easy_handle)> configure_curl;
 
   // Asked in order; the first that matches supplies the value.
@@ -89,8 +93,9 @@ struct ProviderOptions {
 
 enum class ProviderEventType {
   kReady,
-  // Initialisation failed: not ready in time (kGeneral; kReady follows if the
-  // features do arrive), or rejected (kProviderFatal).
+  // Initialisation failed: not ready in time, or the only request failed with a
+  // poll interval of 0 (kGeneral; kReady follows if the features do arrive), or
+  // rejected (kProviderFatal).
   kError,
   // The connection has stopped for good. Flags still resolve, from the last
   // features.
@@ -114,7 +119,9 @@ struct ProviderEvent {
 //   api.SetProviderAndWait(*provider);
 //   api.GetClient()->GetBooleanValue("new-checkout", false, context);
 //
-// All methods can be called from any thread.
+// All methods can be called from any thread. A process that forks has to create
+// and register its provider after it does: the threads that keep the features
+// up to date do not survive a fork.
 class FeatureHubProvider : public openfeature::FeatureProvider {
  public:
   using EventListener = std::function<void(const ProviderEvent&)>;
@@ -169,9 +176,9 @@ class FeatureHubProvider : public openfeature::FeatureProvider {
   // For when the attributes of a server-evaluated key's one user change:
   // fetches the context's features, if they are not held, and waits for them.
   // Resolving a flag does this too; this one also asks again if an earlier
-  // request for the same context failed. Not for changing to another user:
-  // shut this provider down, and create a new one. Does nothing with a
-  // client-evaluated key.
+  // request for the same context failed. Another user is refused, with
+  // InvalidArgument: shut this provider down, and create a new one. Does nothing
+  // with a client-evaluated key.
   absl::Status SetContext(const openfeature::EvaluationContext& ctx);
 
  private:

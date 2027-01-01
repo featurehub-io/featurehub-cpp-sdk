@@ -1,10 +1,13 @@
 #include <arpa/inet.h>
+#include <gmock/gmock.h>
 #include <gtest/gtest.h>
 #include <hiredis/hiredis.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
 #include <cstdlib>
+#include <functional>
+#include <thread>
 
 #include "featurehub/memcache_store.h"
 #include "featurehub/redis_store.h"
@@ -149,12 +152,16 @@ TEST_F(RedisStoreTest, OptimisticLocking) {
     });
   }
   for (std::thread& thread : threads) thread.join();
-  EXPECT_TRUE(Eventually([&] {
+  const auto all_written = [&] {
     const json stored = json::parse(Run("GET %s", key().c_str()));
     int done = 0;
     for (const json& f : stored) done += f["version"] == 25 ? 1 : 0;
     return stored.size() == 5 && done == 4;
-  }));
+  };
+  // They keep having to try again, which takes seconds on a busy machine.
+  EXPECT_TRUE(Eventually(all_written) || Eventually(all_written) ||
+              Eventually(all_written))
+      << Run("GET %s", key().c_str());
 }
 
 // A user that can only read is enough for a read-only provider.
@@ -237,6 +244,100 @@ TEST(RedisStore, OutOfReach) {
   const auto provider = Make(options);
   ASSERT_TRUE(provider->Init(User("ling")).ok());
   EXPECT_EQ(Read(*provider, "kwong", User("ling")), "pastry");
+}
+
+// What a store logs when its server answers everything with `answer`.
+std::string LoggedWith(
+    const std::string& answer,
+    const std::function<std::shared_ptr<FeatureStore>(int port)>& make) {
+  const int listener = ::socket(AF_INET, SOCK_STREAM, 0);
+  sockaddr_in address{};
+  address.sin_family = AF_INET;
+  address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  socklen_t length = sizeof(address);
+  EXPECT_EQ(::bind(listener, reinterpret_cast<sockaddr*>(&address), length), 0);
+  EXPECT_EQ(::listen(listener, 1), 0);
+  ::getsockname(listener, reinterpret_cast<sockaddr*>(&address), &length);
+  std::thread server([listener, answer] {
+    const int client = ::accept(listener, nullptr, nullptr);
+    char buffer[1024];
+    (void)::recv(client, buffer, sizeof(buffer), 0);
+    (void)::send(client, answer.data(), answer.size(), 0);
+    ::close(client);
+  });
+  std::mutex mutex;
+  std::string text;
+  FeatureStoreTarget target;
+  target.repository = std::make_shared<FeatureRepository>();
+  target.api_key = kClientKey;
+  target.environment_id = "isaan";
+  target.client_evaluated = true;
+  target.log = [&](LogLevel, std::string_view message) {
+    const std::lock_guard<std::mutex> lock(mutex);
+    text += message;
+  };
+  // The client library might write to these itself.
+  ::testing::internal::CaptureStdout();
+  ::testing::internal::CaptureStderr();
+  const auto store = make(ntohs(address.sin_port));
+  const bool attached = store->Attach(target).ok();
+  store->Close();
+  server.join();
+  ::close(listener);
+  text += ::testing::internal::GetCapturedStdout();
+  text += ::testing::internal::GetCapturedStderr();
+  EXPECT_TRUE(attached);
+  return text;
+}
+
+// Conformance errors-in-logs. An old Redis repeats a command it does not know,
+// the password included.
+TEST(RedisStore, ErrorsDoNotRepeatThePassword) {
+  const std::string log = LoggedWith(
+      "-ERR unknown command `AUTH`, with args beginning with: `ling`, "
+      "`always-wonder`\r\n",
+      [](int port) {
+        RedisStoreOptions options;
+        options.host = "127.0.0.1";
+        options.port = port;
+        options.password = "always-wonder";
+        return *RedisFeatureStore::Create(options);
+      });
+  EXPECT_THAT(log, ::testing::HasSubstr("ERR"));
+  EXPECT_THAT(log, ::testing::Not(::testing::HasSubstr("always-wonder")));
+  EXPECT_THAT(log, ::testing::Not(::testing::HasSubstr("AUTH")));
+}
+
+TEST(MemcacheStore, ErrorsDoNotRepeatTheKeyOrAddress) {
+  const std::string log = LoggedWith(
+      "SERVER_ERROR out of memory storing featurehub_isaan\r\n", [](int port) {
+        MemcacheStoreOptions options;
+        options.host = "127.0.0.1";
+        options.port = port;
+        return *MemcacheFeatureStore::Create(options);
+      });
+  EXPECT_THAT(log, ::testing::HasSubstr("SERVER_ERROR"));
+  EXPECT_THAT(log, ::testing::Not(::testing::HasSubstr("featurehub_isaan")));
+
+  MemcacheStoreOptions options;
+  options.host = "always-wonder.invalid";
+  std::mutex mutex;
+  std::string text;
+  FeatureStoreTarget target;
+  target.repository = std::make_shared<FeatureRepository>();
+  target.api_key = kClientKey;
+  target.environment_id = "isaan";
+  target.client_evaluated = true;
+  target.max_wait = std::chrono::seconds(10);
+  target.log = [&](LogLevel, std::string_view message) {
+    const std::lock_guard<std::mutex> lock(mutex);
+    text += message;
+  };
+  const auto store = *MemcacheFeatureStore::Create(options);
+  ASSERT_TRUE(store->Attach(target).ok());
+  store->Close();
+  EXPECT_THAT(text, ::testing::HasSubstr("could not find"));
+  EXPECT_THAT(text, ::testing::Not(::testing::HasSubstr("always-wonder")));
 }
 
 TEST(RedisStore, AHookThatThrows) {

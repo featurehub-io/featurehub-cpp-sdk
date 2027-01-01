@@ -114,12 +114,26 @@ with. A server that handles requests for many users needs one.
 A **server-evaluated** key is for one user, one provider and one context, never
 more. FeatureHub evaluates the features for that user, so it suits a process that
 acts for one, such as a desktop application. If another user signs in, shut the
-provider down and create a new one.
+provider down and create a new one: the provider refuses another user's context,
+with `INVALID_CONTEXT`, and goes on serving its own.
+
+Once a provider is shut down, only registering it again connects it: reading a flag
+or calling `SetContext` does not. It is still for the same user. So if you register it
+again after that, or because it did not start in time, OpenFeature's global context
+needs that user's targeting key, or it fails to start.
+
+The targeting key says who the user is. The first flag you read decides it, or
+OpenFeature's global context if that has a targeting key when the provider is
+registered. So give the user's targeting key each time you read a flag: without
+one the user is anonymous, and the real one is then refused, as is signing in or
+out on the same provider.
 
 The user's own attributes can change, such as when they upgrade their plan. Call
 `SetContext` with the new ones, which fetches the features again and waits for
 them. It also asks again after a failure. Reading a flag with the new attributes
-fetches them too.
+fetches and waits for them too. All this is for a server-evaluated key: with a
+client-evaluated one, each flag is evaluated for the context it is read with, and
+`SetContext` does nothing.
 
 ## Streaming or polling
 
@@ -137,7 +151,14 @@ options.poll_interval = std::chrono::seconds(30);
 | `kPassivePolling` | Fetches when a flag is read, if the features are older than the interval. |
 
 An interval is at least 5 seconds, or 0 to fetch once and never again. FeatureHub
-can ask for a different interval, which then applies.
+can ask for a different interval, which then applies. With 0, a request that fails
+is not made again, so initialisation fails at once. Initialising the provider again
+makes a new one. So does `SetContext`, but only with a server-evaluated key: with a
+client-evaluated one it does nothing.
+
+If your process forks, create and register the provider in the child, after the
+fork. Its connection, polling and stores run on threads, which a child process
+does not inherit: a provider from before the fork would never see another change.
 
 ## Configuration
 
@@ -170,6 +191,14 @@ options.configure_curl = [](void* curl) {
 };
 ```
 
+The SDK's own log messages never have the API key, but libcurl's can. If you turn
+on its `CURLOPT_VERBOSE` here, or set a `CURLOPT_DEBUGFUNCTION`, it writes out each
+request's full URL, which has the API key, and its headers, which can have the
+user's attributes and a proxy's password. A debug function is also given the
+features received. The SDK does not change what a handle you have configured
+writes, or who can read it: that is your application's responsibility, so keep it
+out of your logs.
+
 ## Contexts
 
 The targeting key becomes FeatureHub's `userkey`. Attribute names are
@@ -197,7 +226,7 @@ key. A server-evaluated key is for [one user](#which-api-key).
 | `FLAG_NOT_FOUND` | There is no such feature. |
 | `TYPE_MISMATCH` | The feature is of another type, or an integer was asked for and the number is not whole. |
 | `PARSE_ERROR` | A JSON feature's value is not valid JSON. |
-| `INVALID_CONTEXT` | The context has a value FeatureHub cannot represent. |
+| `INVALID_CONTEXT` | The context has a value FeatureHub cannot represent, or is another user's and the key is server-evaluated. |
 
 Object flags read `JSON` features whose value is a JSON object. Flag metadata has
 the feature's properties, with `featureVersion` and `featureType`.
@@ -217,7 +246,7 @@ The OpenFeature C++ SDK has no provider events yet, so listen on the provider:
 | Event | When |
 |---|---|
 | `kReady` | The first features arrived. |
-| `kError` | They did not arrive within `wait_for_ready`, or FeatureHub rejected the connection. |
+| `kError` | They did not arrive within `wait_for_ready`, the only request failed (with a poll interval of 0), or FeatureHub rejected the connection. |
 | `kStale` | The connection stopped for good. Flags still resolve, from the last features. |
 | `kConfigurationChanged` | Features were added, removed or changed. |
 
@@ -225,6 +254,10 @@ If the first features arrive after `wait_for_ready`, `kReady` follows the
 `kError` and flags resolve normally. OpenFeature's own
 `client->GetProviderStatus()` cannot follow that, and stays `kError`; use
 `provider->IsReady()` for a health check.
+
+If the provider is shut down and registered again, `kReady` is given again once
+its features arrive. Read your flags again then: any of them may have changed,
+without a `kConfigurationChanged`.
 
 Listeners run on the provider's threads, so should not block.
 
@@ -306,8 +339,7 @@ if (store.ok()) options.stores.push_back(*store);
   returns a connection you have made with hiredis.
 - Memcache's largest item, 1 MB unless you raise it with `-I`, has to hold all of
   the features. TLS and SASL are not supported.
-- A store works for one registered provider at a time, and has a thread of its
-  own: a process that forks has to register its provider after it does.
+- A store works for one registered provider at a time.
 
 ### Without connecting to FeatureHub
 
@@ -337,6 +369,21 @@ connection altogether: a `Transport` gives the features it receives to the
 `generation` of the context they were fetched for. Features or failures that
 arrive after the context has changed are then ignored. Otherwise they would be
 taken for the new context's.
+
+If you listen to the repository's readiness, `Readiness::kStale` means there are
+features to use, though they may be out of date. Code that waits for the first
+features should go on for `kStale` as well as for `kReady`, as it may only be told
+`kStale`. (The provider's own events always give `kReady` before
+`kStale`.)
+
+The factory is called each time the provider starts, with a new repository. If it
+uses the same connection each time, that has to give its features to the newest
+one.
+
+A `Transport` is given the Edge URL and API key. What it logs is your
+application's responsibility, and so is the text of its failures and exceptions,
+which the SDK logs and can give to event listeners: keep the key, and URLs that
+have it, out of them. The same goes for a `FeatureStore` and `redis.connect`.
 
 ## Updating features
 
